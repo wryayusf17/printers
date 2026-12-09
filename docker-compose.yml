@@ -1,0 +1,30 @@
+services:
+  epson-manager:
+    build: .
+    container_name: epson-printer-manager
+    restart: unless-stopped
+    # Works out of the box on Windows/macOS Docker Desktop and Linux at http://localhost:8085.
+    # For Linux servers where you want mDNS multicast auto-discovery on the host LAN,
+    # comment out `ports:` below and uncomment `network_mode: host`.
+    ports:
+      - "8085:8085"
+    # network_mode: host
+    environment:
+      PORT: "8085"
+      DISCOVER_ON_STARTUP: "true"
+      MDNS_TIMEOUT: "3.0"
+      SNMP_READ_COMMUNITY: "public"
+      SNMP_WRITE_COMMUNITY: "private"
+      HEAD_CLEAN_COOLDOWN_SECONDS: "600"
+      NOZZLE_CHECK_COOLDOWN_SECONDS: "60"
+      REBOOT_COOLDOWN_SECONDS: "120"
+      LOW_INK_THRESHOLD: "20"
+      # Set a password before giving staff access:
+      # DASHBOARD_PASSWORD: "change-me-strong-password"
+      # Optional: start with simulated printers for testing:
+      # DEMO_MODE: "false"
+    volumes:
+      - epson_manager_data:/app/data
+
+volumes:
+  epson_manager_data:

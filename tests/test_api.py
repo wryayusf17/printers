@@ -1,0 +1,152 @@
+"""FastAPI integration tests covering discovery, ink telemetry, cooldown 429, settings, and auth."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+from app.store import PrinterStore
+
+
+def _make_client(tmp_path: Path, password: str = "") -> TestClient:
+    store = PrinterStore(state_file=tmp_path / "state.json")
+    app = create_app(store=store, discover_on_startup=False, dashboard_password=password)
+    return TestClient(app)
+
+
+def test_health_and_demo_fleet_lifecycle(tmp_path: Path):
+    with _make_client(tmp_path) as client:
+        r = client.get("/api/health")
+        assert r.status_code == 200
+        assert r.json()["status"] == "ok"
+        assert r.json()["printers_count"] == 0
+
+        # Load demo fleet
+        loaded = client.post("/api/demo/load")
+        assert loaded.status_code == 200
+        printers = loaded.json()
+        assert len(printers) == 3
+        assert any(p["has_low_ink"] for p in printers)
+        assert all(len(p["ink_levels"]) == 5 for p in printers)
+
+        target_ip = printers[0]["ip"]
+
+        # Head clean succeeds first time
+        clean1 = client.post(f"/api/printers/{target_ip}/head-clean", json={"mode": "all"})
+        assert clean1.status_code == 200
+        body1 = clean1.json()
+        assert body1["status"] == "success"
+        assert body1["cooldown_remaining_seconds"] > 0
+        assert body1["printer"]["head_clean_count_24h"] == 1
+
+        # Second immediate head clean returns HTTP 429 Too Many Requests
+        clean2 = client.post(f"/api/printers/{target_ip}/head-clean", json={"mode": "black"})
+        assert clean2.status_code == 429
+        body2 = clean2.json()
+        assert body2["status"] == "cooldown"
+        assert body2["cooldown_remaining_seconds"] > 0
+
+        # Nozzle check succeeds then enters cooldown
+        nc1 = client.post(f"/api/printers/{target_ip}/nozzle-check")
+        assert nc1.status_code == 200
+        nc2 = client.post(f"/api/printers/{target_ip}/nozzle-check")
+        assert nc2.status_code == 429
+
+        # Reboot succeeds then enters cooldown
+        rb1 = client.post(f"/api/printers/{target_ip}/reboot", json={"reset_type": "warm"})
+        assert rb1.status_code == 200
+        rb2 = client.post(f"/api/printers/{target_ip}/reboot", json={"reset_type": "cold"})
+        assert rb2.status_code == 429
+
+        # Activity logs captured everything
+        logs = client.get("/api/logs").json()
+        assert len(logs) >= 6
+        assert any(entry["status"] == "cooldown" for entry in logs)
+
+        # Clear demo fleet
+        cleared = client.delete("/api/demo")
+        assert cleared.status_code == 200
+        assert cleared.json() == []
+
+
+def test_validation_settings_and_printer_update(tmp_path: Path):
+    with _make_client(tmp_path) as client:
+        # Invalid IP rejected
+        bad_ip = client.post("/api/printers/not-an-ip/head-clean")
+        assert bad_ip.status_code == 400
+
+        # Oversized subnet rejected cleanly
+        huge_subnet = client.post("/api/discover?subnet=10.0.0.0/8")
+        assert huge_subnet.status_code == 400
+
+        # Update runtime settings
+        put_res = client.put(
+            "/api/settings",
+            json={
+                "head_clean_cooldown_seconds": 900,
+                "nozzle_check_cooldown_seconds": 45,
+                "reboot_cooldown_seconds": 180,
+                "low_ink_threshold": 25,
+                "snmp_read_community": "public",
+                "snmp_write_community": "private",
+                "auto_refresh_seconds": 30,
+            },
+        )
+        assert put_res.status_code == 200
+        assert put_res.json()["head_clean_cooldown_seconds"] == 900
+
+        # Load demo, rename printer, delete printer
+        printers = client.post("/api/demo/load").json()
+        ip = printers[0]["ip"]
+        patched = client.patch(f"/api/printers/{ip}", json={"name": "Lobby Main Epson"})
+        assert patched.status_code == 200
+        assert patched.json()["name"] == "Lobby Main Epson"
+
+        deleted = client.delete(f"/api/printers/{ip}")
+        assert deleted.status_code == 200
+        assert client.get(f"/api/printers/{ip}").status_code == 404
+
+
+def test_optional_password_authentication(tmp_path: Path):
+    with _make_client(tmp_path, password="super-secret-password") as client:
+        status_unauth = client.get("/api/auth/status").json()
+        assert status_unauth == {"auth_enabled": True, "authenticated": False}
+
+        # Protected endpoints require token
+        assert client.get("/api/printers").status_code == 401
+
+        # Wrong password rejected
+        bad_login = client.post("/api/auth/login", json={"password": "wrong"})
+        assert bad_login.status_code == 401
+
+        # Correct password issues bearer token
+        ok_login = client.post("/api/auth/login", json={"password": "super-secret-password"})
+        assert ok_login.status_code == 200
+        token = ok_login.json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        assert client.get("/api/auth/status", headers=headers).json()["authenticated"] is True
+        assert client.get("/api/printers", headers=headers).status_code == 200
+
+
+def test_spa_static_assets_served(tmp_path: Path):
+    import re
+    from app.main import STATIC_DIR
+
+    index_file = STATIC_DIR / "index.html"
+    if not index_file.is_file():
+        return
+
+    with _make_client(tmp_path) as client:
+        root = client.get("/")
+        assert root.status_code == 200
+        assert 'id="root"' in root.text
+        assets = re.findall(r'/assets/[^"]+', root.text)
+        assert len(assets) >= 2
+        for asset_path in assets:
+            res = client.get(asset_path)
+            assert res.status_code == 200
+            assert len(res.content) > 0
+

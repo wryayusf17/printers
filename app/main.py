@@ -1,0 +1,457 @@
+"""FastAPI backend & static React dashboard server for Epson Network Printer Manager."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import secrets
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.config import config
+from app.discovery import detect_local_subnets, detect_windows_printer_subnets, discover_lan, scan_subnet
+from app.models import (
+    ActionResponse,
+    ActivityLogEntry,
+    AuthStatusResponse,
+    DiscoverRequest,
+    HeadCleanRequest,
+    LoginRequest,
+    LoginResponse,
+    PrinterCreateRequest,
+    PrinterResponse,
+    PrinterUpdateRequest,
+    RebootRequest,
+    RuntimeSettings,
+    SettingsResponse,
+)
+from app.printer_service import (
+    probe_printer,
+    refresh_all_printers,
+    refresh_printer_in_store,
+    trigger_head_clean,
+    trigger_nozzle_check,
+    trigger_snmp_reboot,
+    validate_ipv4,
+)
+from app.store import PrinterStore
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+TOKEN_TTL_SECONDS = 86400 * 7  # 7 days
+_RUNTIME_SECRET = (config.auth_secret or secrets.token_hex(32)).encode("utf-8")
+
+
+def _sign_token(expires_at: int) -> str:
+    payload = f"epson-mgr:{expires_at}".encode("utf-8")
+    sig = hmac.new(_RUNTIME_SECRET, payload, hashlib.sha256).hexdigest()
+    return f"{expires_at}.{sig}"
+
+
+def _verify_token(token: str | None) -> bool:
+    if not token or "." not in token:
+        return False
+    exp_str, sig = token.split(".", 1)
+    try:
+        expires_at = int(exp_str)
+    except ValueError:
+        return False
+    if expires_at < int(time.time()):
+        return False
+    expected = hmac.new(_RUNTIME_SECRET, f"epson-mgr:{expires_at}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def create_app(
+    store: PrinterStore | None = None,
+    *,
+    discover_on_startup: bool | None = None,
+    dashboard_password: str | None = None,
+) -> FastAPI:
+    app_store = store or PrinterStore()
+    auto_discover = config.discover_on_startup if discover_on_startup is None else discover_on_startup
+    password = config.dashboard_password if dashboard_password is None else dashboard_password
+
+    def require_auth(authorization: str | None = Header(default=None)) -> None:
+        if not password:
+            return
+        token = None
+        if authorization and authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+        if not _verify_token(token):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required",
+            )
+
+    def _run_startup_discovery() -> None:
+        settings = app_store.get_settings()
+        if not settings.saved_subnets:
+            win_subnets = detect_windows_printer_subnets()
+            if win_subnets:
+                settings.saved_subnets = win_subnets
+                app_store.update_settings(settings)
+        try:
+            discovered, label = discover_lan(
+                timeout=config.mdns_timeout,
+                read_community=settings.snmp_read_community,
+                write_community=settings.snmp_write_community,
+                low_ink_threshold=settings.low_ink_threshold,
+                fallback_local_subnet=True,
+                saved_subnets=settings.saved_subnets,
+            )
+            for rec in discovered:
+                app_store.upsert_printer(rec)
+            app_store.add_log(
+                "startup_discovery",
+                "success",
+                f"Startup auto-discovery ({label}) found {len(discovered)} printer(s).",
+            )
+        except Exception as exc:
+            app_store.add_log("startup_discovery", "error", f"Startup discovery error: {exc}")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        bg_task: asyncio.Task[None] | None = None
+        if config.demo_mode and not app_store.list_printers():
+            app_store.load_demo_fleet()
+        elif auto_discover:
+            # Run discovery asynchronously in a worker thread so the HTTP server is ready immediately
+            bg_task = asyncio.create_task(asyncio.to_thread(_run_startup_discovery))
+        yield
+        if bg_task and not bg_task.done():
+            bg_task.cancel()
+
+    app = FastAPI(title="Network Printer Fleet Manager", version="1.1.0", lifespan=lifespan)
+    app.state.store = app_store
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # ------------------------------------------------------------------
+    # Health & Authentication
+    # ------------------------------------------------------------------
+
+    @app.get("/api/health")
+    def health() -> dict[str, object]:
+        return {
+            "status": "ok",
+            "printers_count": len(app_store.list_printers()),
+            "auth_enabled": bool(password),
+        }
+
+    @app.get("/api/auth/status", response_model=AuthStatusResponse)
+    def auth_status(authorization: str | None = Header(default=None)) -> AuthStatusResponse:
+        if not password:
+            return AuthStatusResponse(auth_enabled=False, authenticated=True)
+        token = authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else None
+        return AuthStatusResponse(auth_enabled=True, authenticated=_verify_token(token))
+
+    @app.post("/api/auth/login", response_model=LoginResponse)
+    def login(body: LoginRequest) -> LoginResponse:
+        if not password:
+            return LoginResponse(token="open", expires_in=TOKEN_TTL_SECONDS)
+        if not hmac.compare_digest(body.password, password):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid password")
+        expires_at = int(time.time()) + TOKEN_TTL_SECONDS
+        return LoginResponse(token=_sign_token(expires_at), expires_in=TOKEN_TTL_SECONDS)
+
+    # ------------------------------------------------------------------
+    # Printers CRUD & Telemetry Refresh
+    # ------------------------------------------------------------------
+
+    @app.get("/api/printers", response_model=list[PrinterResponse], dependencies=[Depends(require_auth)])
+    def list_printers() -> list[PrinterResponse]:
+        return app_store.list_printers()
+
+    @app.post("/api/printers/refresh-all", response_model=list[PrinterResponse], dependencies=[Depends(require_auth)])
+    def refresh_all() -> list[PrinterResponse]:
+        refresh_all_printers(app_store)
+        return app_store.list_printers()
+
+    @app.get("/api/network/subnets", dependencies=[Depends(require_auth)])
+    def list_local_subnets() -> dict[str, list[str]]:
+        return {"subnets": detect_local_subnets()}
+
+    @app.get("/api/printers/{ip}", response_model=PrinterResponse, dependencies=[Depends(require_auth)])
+    def get_printer(ip: str) -> PrinterResponse:
+        try:
+            clean_ip = validate_ipv4(ip)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        printer = app_store.get_printer(clean_ip)
+        if not printer:
+            raise HTTPException(status_code=404, detail=f"Printer {clean_ip} not found")
+        return printer
+
+    @app.post("/api/printers", response_model=PrinterResponse, status_code=201, dependencies=[Depends(require_auth)])
+    def add_printer(body: PrinterCreateRequest) -> PrinterResponse:
+        settings = app_store.get_settings()
+        record = probe_printer(
+            body.ip,
+            name=body.name,
+            port=body.port,
+            read_community=body.read_community,
+            write_community=body.write_community,
+            discovery_source="manual",
+            low_ink_threshold=settings.low_ink_threshold,
+        )
+        if body.name:
+            record.pinned = True
+        saved = app_store.upsert_printer(record, preserve_user_fields=False)
+        app_store.add_log(
+            "add_printer",
+            "success",
+            f"Added printer {saved.name} ({saved.ip}) — {'Online' if saved.online else 'Offline'}.",
+            printer_ip=saved.ip,
+            printer_name=saved.name,
+        )
+        return saved
+
+    @app.patch("/api/printers/{ip}", response_model=PrinterResponse, dependencies=[Depends(require_auth)])
+    def update_printer(ip: str, body: PrinterUpdateRequest) -> PrinterResponse:
+        try:
+            clean_ip = validate_ipv4(ip)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        updated = app_store.update_printer_fields(
+            clean_ip,
+            name=body.name,
+            port=body.port,
+            read_community=body.read_community,
+            write_community=body.write_community,
+            pinned=body.pinned,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"Printer {clean_ip} not found")
+        app_store.add_log(
+            "update_printer",
+            "success",
+            f"Updated settings for {updated.name} ({clean_ip}).",
+            printer_ip=clean_ip,
+            printer_name=updated.name,
+        )
+        return updated
+
+    @app.delete("/api/printers/{ip}", dependencies=[Depends(require_auth)])
+    def remove_printer(ip: str) -> dict[str, str]:
+        try:
+            clean_ip = validate_ipv4(ip)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        existing = app_store.get_printer(clean_ip)
+        if not app_store.delete_printer(clean_ip):
+            raise HTTPException(status_code=404, detail=f"Printer {clean_ip} not found")
+        app_store.add_log(
+            "remove_printer",
+            "success",
+            f"Removed printer {existing.name if existing else clean_ip} ({clean_ip}).",
+            printer_ip=clean_ip,
+            printer_name=existing.name if existing else None,
+        )
+        return {"status": "deleted", "ip": clean_ip}
+
+    @app.post("/api/printers/{ip}/refresh", response_model=PrinterResponse, dependencies=[Depends(require_auth)])
+    def refresh_printer(ip: str) -> PrinterResponse:
+        try:
+            clean_ip = validate_ipv4(ip)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        refreshed = refresh_printer_in_store(app_store, clean_ip)
+        if not refreshed:
+            raise HTTPException(status_code=404, detail=f"Printer {clean_ip} not found")
+        result = app_store.get_printer(clean_ip)
+        assert result is not None
+        return result
+
+    # ------------------------------------------------------------------
+    # Auto-Discovery (mDNS + Subnet Scanner)
+    # ------------------------------------------------------------------
+
+    @app.post("/api/discover", response_model=list[PrinterResponse], dependencies=[Depends(require_auth)])
+    def run_discovery(
+        subnet: str | None = Query(default=None),
+        body: DiscoverRequest | None = None,
+    ) -> list[PrinterResponse]:
+        target_subnet = subnet or (body.subnet if body else None)
+        settings = app_store.get_settings()
+        read_comm = (body.read_community if body and body.read_community else None) or settings.snmp_read_community
+
+        try:
+            if target_subnet and target_subnet.strip():
+                found = scan_subnet(
+                    target_subnet.strip(),
+                    read_community=read_comm,
+                    write_community=settings.snmp_write_community,
+                    low_ink_threshold=settings.low_ink_threshold,
+                )
+                source_label = f"subnet {target_subnet.strip()}"
+            else:
+                found, source_label = discover_lan(
+                    timeout=config.mdns_timeout,
+                    read_community=read_comm,
+                    write_community=settings.snmp_write_community,
+                    low_ink_threshold=settings.low_ink_threshold,
+                    fallback_local_subnet=True,
+                    saved_subnets=settings.saved_subnets,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            app_store.add_log("discovery", "error", f"Discovery failed: {exc}")
+            raise HTTPException(status_code=500, detail=f"Discovery failed: {exc}") from exc
+
+        for rec in found:
+            app_store.upsert_printer(rec)
+
+        app_store.add_log(
+            "discovery",
+            "success",
+            f"Discovery via {source_label} found {len(found)} printer(s).",
+        )
+        return app_store.list_printers()
+
+    # ------------------------------------------------------------------
+    # Maintenance Actions (with HTTP 429 Cooldown Protection)
+    # ------------------------------------------------------------------
+
+    @app.post("/api/printers/{ip}/head-clean", response_model=ActionResponse, dependencies=[Depends(require_auth)])
+    def head_clean(ip: str, body: HeadCleanRequest | None = None):
+        try:
+            clean_ip = validate_ipv4(ip)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        mode = body.mode if body else "all"
+        strength = body.strength if body else "normal"
+        result = trigger_head_clean(clean_ip, app_store, mode=mode, strength=strength)
+        if result.status == "cooldown":
+            return JSONResponse(status_code=429, content=result.model_dump())
+        return result
+
+    @app.post("/api/printers/{ip}/nozzle-check", response_model=ActionResponse, dependencies=[Depends(require_auth)])
+    def nozzle_check(ip: str):
+        try:
+            clean_ip = validate_ipv4(ip)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        result = trigger_nozzle_check(clean_ip, app_store)
+        if result.status == "cooldown":
+            return JSONResponse(status_code=429, content=result.model_dump())
+        return result
+
+    @app.post("/api/printers/{ip}/reboot", response_model=ActionResponse, dependencies=[Depends(require_auth)])
+    def reboot(
+        ip: str,
+        community: str | None = Query(default=None),
+        body: RebootRequest | None = None,
+    ):
+        try:
+            clean_ip = validate_ipv4(ip)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        target_community = community or (body.community if body else None)
+        reset_type = body.reset_type if body else "cold"
+        result = trigger_snmp_reboot(
+            clean_ip,
+            app_store,
+            community=target_community,
+            reset_type=reset_type,
+        )
+        if result.status == "cooldown":
+            return JSONResponse(status_code=429, content=result.model_dump())
+        return result
+
+    # ------------------------------------------------------------------
+    # Activity Logs, Settings & Demo Fleet
+    # ------------------------------------------------------------------
+
+    @app.get("/api/logs", response_model=list[ActivityLogEntry], dependencies=[Depends(require_auth)])
+    def get_logs(limit: int = Query(default=50, ge=1, le=200)) -> list[ActivityLogEntry]:
+        return app_store.get_logs(limit=limit)
+
+    @app.delete("/api/logs", dependencies=[Depends(require_auth)])
+    def clear_logs() -> dict[str, str]:
+        app_store.clear_logs()
+        return {"status": "cleared"}
+
+    @app.get("/api/settings", response_model=SettingsResponse, dependencies=[Depends(require_auth)])
+    def get_settings() -> SettingsResponse:
+        s = app_store.get_settings()
+        return SettingsResponse(**s.model_dump(), auth_enabled=bool(password))
+
+    @app.put("/api/settings", response_model=SettingsResponse, dependencies=[Depends(require_auth)])
+    def update_settings(body: RuntimeSettings) -> SettingsResponse:
+        updated = app_store.update_settings(body)
+        app_store.add_log(
+            "settings",
+            "success",
+            (
+                f"Updated cooldowns (Head Clean {updated.head_clean_cooldown_seconds}s, "
+                f"Nozzle Check {updated.nozzle_check_cooldown_seconds}s, "
+                f"Reboot {updated.reboot_cooldown_seconds}s)."
+            ),
+        )
+        return SettingsResponse(**updated.model_dump(), auth_enabled=bool(password))
+
+    @app.post("/api/demo/load", response_model=list[PrinterResponse], dependencies=[Depends(require_auth)])
+    def load_demo() -> list[PrinterResponse]:
+        app_store.load_demo_fleet()
+        return app_store.list_printers()
+
+    @app.delete("/api/demo", response_model=list[PrinterResponse], dependencies=[Depends(require_auth)])
+    def clear_demo() -> list[PrinterResponse]:
+        removed = app_store.clear_demo_printers()
+        if removed:
+            app_store.add_log("demo_clear", "success", f"Removed {removed} simulated printer(s).")
+        return app_store.list_printers()
+
+    # ------------------------------------------------------------------
+    # React SPA Static Serving
+    # ------------------------------------------------------------------
+
+    assets_dir = STATIC_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(request: Request, full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
+        if full_path:
+            candidate = (STATIC_DIR / full_path).resolve()
+            try:
+                candidate.relative_to(STATIC_DIR.resolve())
+                if candidate.is_file():
+                    return FileResponse(candidate)
+            except ValueError:
+                pass
+        index_html = STATIC_DIR / "index.html"
+        if index_html.is_file():
+            return FileResponse(index_html)
+        return HTMLResponse(
+            content=(
+                "<html><body style='font-family:sans-serif;background:#0b0f17;color:#e2e8f0;padding:2rem'>"
+                "<h1>Epson Network Printer Manager API</h1>"
+                "<p>Backend is running. Build the React frontend with <code>cd frontend && npm install && npm run build</code> "
+                "(or run via Docker) to serve the web dashboard here.</p>"
+                "<p>API docs: <a style='color:#38bdf8' href='/docs'>/docs</a></p>"
+                "</body></html>"
+            ),
+            status_code=200,
+        )
+
+    return app
+
+
+app = create_app()
