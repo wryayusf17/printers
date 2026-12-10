@@ -3,7 +3,7 @@
 # 🖨️ Printer Fleet Manager
 
 **Self-hosted, multi-brand network printer dashboard for IT teams & homelabs.**  
-*Auto-discover Epson, Brother, Canon, Xerox & HP printers across LANs and VLANs, monitor live SNMP ink/toner/maintenance box levels, and run cooldown-protected head cleans, nozzle checks, test pages, and reboots — all from one browser tab.*
+*Auto-discover Epson, Brother, Canon, Xerox & HP printers across LANs and VLANs, **print PDFs, images, Word docs & text directly from your browser**, monitor live SNMP ink/toner/maintenance box levels, and run cooldown-protected head cleans, nozzle checks, test pages, and reboots — all from one tab.*
 
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-Backend-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -29,7 +29,8 @@ Managing dozens of office printers usually means juggling bloated vendor apps, w
 
 **Printer Fleet Manager** replaces all of that with a single lightweight, self-hosted web app:
 
-- **No vendor drivers or `net-snmp` required** — speaks raw TCP `9100`, UDP `161` (pure-Python ASN.1 BER SNMP), UDP `3289` (Epson ENPC), UDP `3702` (WS-Discovery), and mDNS directly.
+- **No vendor drivers or `net-snmp` required** — speaks raw TCP `9100`, IPP/IPPS `631`, UDP `161` (pure-Python ASN.1 BER SNMP), UDP `3289` (Epson ENPC), UDP `3702` (WS-Discovery), and mDNS directly.
+- **Print anything from any browser (zero drivers needed)** — upload PDFs, PNG/JPG/WebP/TIFF images, Word (`.docx`), text/code/logs, raw `.pcl`/`.ps`, or paste screenshots (`Ctrl+V`) and quick notes. Automatically negotiates native IPP `application/pdf`, 300 DPI PWG-Raster 5102.4 (`image/pwg-raster` over IPP/IPPS), or PCL5c/PCL5e raster!
 - **No printer Web Admin logins needed** for daily maintenance — triggers native Epson ESC/P2 `REMOTE1`, Brother PJL `PURGE` / `PINCHKPRINT`, and Canon/Xerox/HP PCL5c diagnostic & cleaning sheets straight over Port `9100`.
 - **100% offline-ready** — all React, Tailwind CSS, and Lucide icon assets compile into a local static bundle with zero external CDN requests, ideal for air-gapped or clinic/corporate networks.
 
@@ -39,6 +40,15 @@ Managing dozens of office printers usually means juggling bloated vendor apps, w
 ---
 
 ## ✨ Highlights
+
+### 🖨️ Print Anything — PDFs, Images, Word Docs & Quick Text (Zero Drivers)
+- **Drag-and-drop, file picker, or `Ctrl+V` paste** screenshots right into the dashboard — or type/paste text in the **Quick Print Text** tab
+- **Multi-printer fan-out:** Print a PDF or notice to one printer or broadcast to multiple online printers in one click
+- **Full print options:** Copies (`1–50`), Color / Grayscale, A4 / Letter, One-Sided / Two-Sided Duplex (Long & Short Edge), PDF page ranges (`1-3, 5`), and Image Fit / Fill
+- **Automatic protocol negotiation:** Queries each printer's IPP/IPPS capabilities (`/api/printers/{ip}/capabilities`) and picks the best native format automatically:
+  1. Native IPP `application/pdf` when supported
+  2. Pure-Python **PWG-Raster 5102.4 (`image/pwg-raster` @ 300 DPI)** over IPP/IPPS (works on Epson WorkForce/EcoTank, Brother DCP-T/MFC-J, Canon, HP)
+  3. Pure-Python **PCL5c / PCL5e Raster** over IPP or Raw TCP `9100` (works on Xerox DocuCentre SC2020 & legacy PCL laser printers)
 
 ### 🔍 5-Protocol Auto-Discovery (LAN + Routed VLANs)
 Finds printers across flat `/16` networks and routed multi-VLAN offices in seconds by running five discovery protocols in parallel:
@@ -140,15 +150,18 @@ flowchart LR
     API["FastAPI Backend (:8085)<br/>Cooldown Locks · Auth · JSON Store"]
     DISC["5-Protocol Auto-Discovery<br/>mDNS · ENPC 3289 · SNMP Bcast · WSD 3702 · Port 9100"]
     SNMP["Pure-Python ASN.1 BER SNMP Client<br/>Printer-MIB · Epson ST2 · Brother brInfoMaintenance"]
-    RAW["Raw TCP 9100 Engine<br/>Epson ESC/P2 REMOTE1 · Brother PJL · PCL5c"]
+    PRINT["Universal Print Engine (IPP/IPPS 631 + TCP 9100)<br/>PDFium · PWG-Raster 5102.4 · PCL5c/5e · DOCX/Text"]
+    RAW["Raw TCP 9100 Maintenance<br/>Epson ESC/P2 REMOTE1 · Brother PJL · PCL5c"]
     FLEET["Network Printer Fleet<br/>Epson · Brother · Canon · Xerox · HP"]
 
-    UI <-->|"REST JSON + HTTP 429 Cooldowns"| API
+    UI <-->|"REST JSON + Multipart Upload"| API
     API --> DISC
     API --> SNMP
+    API --> PRINT
     API --> RAW
     DISC -->|"LAN + Saved VLANs"| FLEET
     SNMP <-->|"UDP 161"| FLEET
+    PRINT -->|"IPP/IPPS 631 / TCP 9100"| FLEET
     RAW -->|"TCP 9100"| FLEET
 ```
 
@@ -196,6 +209,9 @@ Interactive OpenAPI / Swagger documentation is built in at **`http://localhost:8
 | `POST /api/printers/{ip}/refresh` | Re-poll SNMP ink levels & status for a single printer |
 | `POST /api/printers/refresh-all` | Re-poll all printers in parallel |
 | `POST /api/discover` | Run full 5-protocol LAN + saved VLAN discovery (or pass `?subnet=192.168.1.0/24`) |
+| `GET /api/printers/{ip}/capabilities` | Probe printer IPP/IPPS capabilities (formats, duplex, color, max copies) |
+| `POST /api/printers/{ip}/print` | Upload & print PDF, image, `.docx`, text, or raw `.pcl`/`.ps` (`multipart/form-data`) |
+| `POST /api/printers/{ip}/print-text` | Render and print typed/pasted text directly (`title`, `text`, `copies`, `paper_size`, `color_mode`, `sides`) |
 | `POST /api/printers/{ip}/head-clean` | Trigger vendor-appropriate Clean (`mode`: `all`/`black`/`color`, `strength`: `normal`/`strong`/`strongest`); returns `429` if cooling down |
 | `POST /api/printers/{ip}/nozzle-check` | Trigger Nozzle Check / Print Quality Check / PCL5c CMYK Test Page; returns `429` if cooling down |
 | `POST /api/printers/{ip}/reboot` | Trigger RFC 3805 SNMP reboot (`reset_type`: `cold`/`warm`); returns `429` if cooling down |
@@ -216,6 +232,7 @@ Interactive OpenAPI / Swagger documentation is built in at **`http://localhost:8
 │   ├── snmp_client.py       # Pure-Python ASN.1 BER SNMPv1/v2c client (zero OS deps)
 │   ├── discovery.py         # mDNS + Epson ENPC + SNMP Broadcast + WSD + Subnet Scanner
 │   ├── printer_service.py   # Ink telemetry (Printer-MIB, Epson ST2, Brother) & TCP 9100 / SNMP actions
+│   ├── print_service.py     # Universal IPP/IPPS, PWG-Raster 5102.4, PCL5c/5e & PDF/Image/DOCX/Text engine
 │   ├── store.py             # Thread-safe persistent JSON store, cooldown locks, logs & demo fleet
 │   └── static/              # Compiled offline React bundle (generated by Vite)
 ├── frontend/                # React 18 + TypeScript + Vite + Tailwind CSS dashboard

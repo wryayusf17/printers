@@ -150,3 +150,87 @@ def test_spa_static_assets_served(tmp_path: Path):
             assert res.status_code == 200
             assert len(res.content) > 0
 
+
+def test_print_file_and_text_endpoints(tmp_path: Path):
+    import io
+    from PIL import Image
+
+    with _make_client(tmp_path) as client:
+        printers = client.post("/api/demo/load").json()
+        ip = printers[0]["ip"]
+        initial_pages = printers[0]["page_count"]
+
+        # Capabilities endpoint on demo printer
+        caps = client.get(f"/api/printers/{ip}/capabilities")
+        assert caps.status_code == 200
+        assert caps.json()["supports_pwg_raster"] is True
+        assert caps.json()["color_supported"] is True
+
+        # Invalid IP rejected
+        assert client.get("/api/printers/bad-ip/capabilities").status_code == 400
+        assert client.post("/api/printers/bad-ip/print-text", json={"text": "hi"}).status_code == 400
+
+        # Upload 2-page PDF with page_range="2"
+        p1 = Image.new("RGB", (200, 280), (255, 255, 255))
+        p2 = Image.new("RGB", (200, 280), (200, 220, 255))
+        pdf_buf = io.BytesIO()
+        p1.save(pdf_buf, format="PDF", save_all=True, append_images=[p2])
+        pdf_res = client.post(
+            f"/api/printers/{ip}/print",
+            files={"file": ("report.pdf", pdf_buf.getvalue(), "application/pdf")},
+            data={"copies": "2", "color_mode": "color", "paper_size": "a4", "page_range": "2"},
+        )
+        assert pdf_res.status_code == 200
+        body = pdf_res.json()
+        assert body["status"] == "success"
+        assert body["pages"] == 1
+        assert body["copies"] == 2
+        assert body["printer"]["page_count"] == initial_pages + 2
+
+        # Upload PNG image
+        png_buf = io.BytesIO()
+        p2.save(png_buf, format="PNG")
+        png_res = client.post(
+            f"/api/printers/{ip}/print",
+            files={"file": ("chart.png", png_buf.getvalue(), "image/png")},
+            data={"copies": "1", "fit_mode": "fill"},
+        )
+        assert png_res.status_code == 200
+        assert png_res.json()["status"] == "success"
+
+        # Empty file returns error payload cleanly
+        empty_res = client.post(
+            f"/api/printers/{ip}/print",
+            files={"file": ("empty.txt", b"", "text/plain")},
+        )
+        assert empty_res.status_code == 200
+        assert empty_res.json()["status"] == "error"
+
+        # Unsupported binary file rejected cleanly
+        bin_res = client.post(
+            f"/api/printers/{ip}/print",
+            files={"file": ("archive.bin", b"\x00\x01\x02\x03binary", "application/octet-stream")},
+        )
+        assert bin_res.status_code == 200
+        assert bin_res.json()["status"] == "error"
+
+        # Quick Print Text endpoint
+        txt_res = client.post(
+            f"/api/printers/{ip}/print-text",
+            json={
+                "title": "Lab Label",
+                "text": "Sample #1042\nStatus: Ready for pickup",
+                "copies": 1,
+                "color_mode": "monochrome",
+                "paper_size": "a4",
+                "sides": "one-sided",
+            },
+        )
+        assert txt_res.status_code == 200
+        assert txt_res.json()["status"] == "success"
+        assert txt_res.json()["pages"] == 1
+
+        # Activity logs record print_job entries
+        logs = client.get("/api/logs").json()
+        assert any(entry["action"] == "print_job" and entry["status"] == "success" for entry in logs)
+

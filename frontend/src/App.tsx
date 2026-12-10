@@ -16,6 +16,7 @@ import { ConfirmModal, type ConfirmDialogState } from "./components/ConfirmModal
 import { DiscoveryBar } from "./components/DiscoveryBar";
 import { Header } from "./components/Header";
 import { LoginScreen } from "./components/LoginScreen";
+import { PrintModal } from "./components/PrintModal";
 import { PrinterCard } from "./components/PrinterCard";
 import { SettingsModal } from "./components/SettingsModal";
 import { StatsBar } from "./components/StatsBar";
@@ -28,6 +29,7 @@ import type {
   PrinterCreatePayload,
   PrinterUpdatePayload,
   PrinterVendor,
+  PrintJobResponse,
   RebootMode,
   RuntimeSettings,
   SortMode,
@@ -89,6 +91,8 @@ export default function App() {
   const [editingPrinter, setEditingPrinter] = useState<Printer | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [printModalOpen, setPrintModalOpen] = useState(false);
+  const [printTargetPrinter, setPrintTargetPrinter] = useState<Printer | null>(null);
 
   const [toasts, setToasts] = useState<Toast[]>([]);
 
@@ -366,6 +370,27 @@ export default function App() {
     }
   };
 
+  const handlePrintCompleted = useCallback(
+    async (results: PrintJobResponse[]) => {
+      for (const res of results) {
+        if (res.printer) replacePrinter(res.printer);
+      }
+      await refreshLogs();
+      const okCount = results.filter((r) => r.status === "success").length;
+      const errCount = results.length - okCount;
+      if (results.length === 1) {
+        pushToast(results[0].message, results[0].status);
+      } else if (errCount === 0) {
+        pushToast(`Print job sent to ${okCount} printer(s).`, "success");
+      } else if (okCount === 0) {
+        pushToast(`Print job failed on ${errCount} printer(s).`, "error");
+      } else {
+        pushToast(`Printed on ${okCount} printer(s); ${errCount} failed.`, "error");
+      }
+    },
+    [pushToast, refreshLogs, replacePrinter]
+  );
+
   const handleClearLogs = async () => {
     try {
       await api.clearLogs();
@@ -456,7 +481,12 @@ export default function App() {
         autoRefreshSeconds={settings.auto_refresh_seconds}
         logCount={logs.length}
         authEnabled={authEnabled}
+        hasPrinters={printers.length > 0}
         onRefreshAll={handleRefreshAll}
+        onOpenPrint={() => {
+          setPrintTargetPrinter(null);
+          setPrintModalOpen(true);
+        }}
         onOpenAdd={() => {
           setEditingPrinter(null);
           setAddModalOpen(true);
@@ -611,6 +641,10 @@ export default function App() {
                 nowMs={nowMs}
                 isBusy={Boolean(busyIps[printer.ip])}
                 onRefresh={(ip) => void handleRefreshOne(ip)}
+                onRequestPrint={(p) => {
+                  setPrintTargetPrinter(p);
+                  setPrintModalOpen(true);
+                }}
                 onRequestHeadClean={(p) => setConfirmDialog({ type: "head_clean", printer: p })}
                 onRequestNozzleCheck={(p) => void handleNozzleCheck(p)}
                 onRequestReboot={(p) => setConfirmDialog({ type: "reboot", printer: p })}
@@ -657,6 +691,17 @@ export default function App() {
         onSave={handleSaveSettings}
         onLoadDemo={handleLoadDemo}
         onClearDemo={handleClearDemo}
+      />
+
+      <PrintModal
+        open={printModalOpen}
+        printers={printers}
+        initialPrinter={printTargetPrinter}
+        onClose={() => {
+          setPrintModalOpen(false);
+          setPrintTargetPrinter(null);
+        }}
+        onCompleted={(outcomes) => void handlePrintCompleted(outcomes)}
       />
 
       <ActivityLogDrawer

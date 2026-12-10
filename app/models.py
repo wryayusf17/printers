@@ -178,3 +178,44 @@ class LoginRequest(BaseModel):
 class LoginResponse(BaseModel):
     token: str
     expires_in: int
+
+
+PaperSize = Literal["a4", "letter"]
+ColorMode = Literal["color", "monochrome"]
+DuplexMode = Literal["one-sided", "two-sided-long-edge", "two-sided-short-edge"]
+FitMode = Literal["fit", "fill"]
+
+
+class PrintTextRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=500_000)
+    title: str = Field(default="Quick Note", max_length=120)
+    copies: int = Field(default=1, ge=1, le=50)
+    color_mode: ColorMode = "monochrome"
+    paper_size: PaperSize = "a4"
+    sides: DuplexMode = "one-sided"
+
+
+class PrinterCapabilitiesResponse(BaseModel):
+    ip: str
+    ipp_url: str | None = None
+    document_formats: list[str] = Field(default_factory=list)
+    sides_supported: list[str] = Field(default_factory=list)
+    color_supported: bool = True
+    default_media: str = "iso_a4_210x297mm"
+    max_copies: int = 99
+    supports_direct_pdf: bool = False
+    supports_pwg_raster: bool = False
+    supports_pcl: bool = False
+
+
+class PrintJobResponse(BaseModel):
+    status: Literal["success", "error"]
+    ip: str
+    filename: str
+    pages: int = 0
+    copies: int = 1
+    transport: str = ""
+    document_format: str = ""
+    job_id: int | None = None
+    message: str
+    printer: PrinterResponse | None = None

@@ -5,8 +5,12 @@ import type {
   HeadCleanMode,
   HeadCleanStrength,
   Printer,
+  PrinterCapabilities,
   PrinterCreatePayload,
   PrinterUpdatePayload,
+  PrintFileOptions,
+  PrintJobResponse,
+  PrintTextPayload,
   RebootMode,
   RuntimeSettings,
 } from "../types/printer";
@@ -48,7 +52,7 @@ export function setAuthToken(token: string | null): void {
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getAuthToken();
   const headers = new Headers(init.headers);
-  if (init.body && !headers.has("Content-Type")) {
+  if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   if (token) {
@@ -181,6 +185,36 @@ export const api = {
       }
       throw err;
     }
+  },
+
+  getPrinterCapabilities(ip: string): Promise<PrinterCapabilities> {
+    return request<PrinterCapabilities>(
+      `/api/printers/${encodeURIComponent(ip)}/capabilities`
+    );
+  },
+
+  printFile(ip: string, file: File, opts: PrintFileOptions): Promise<PrintJobResponse> {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    form.append("copies", String(opts.copies));
+    form.append("color_mode", opts.color_mode);
+    form.append("paper_size", opts.paper_size);
+    form.append("sides", opts.sides);
+    form.append("fit_mode", opts.fit_mode);
+    if (opts.page_range && opts.page_range.trim()) {
+      form.append("page_range", opts.page_range.trim());
+    }
+    return request<PrintJobResponse>(`/api/printers/${encodeURIComponent(ip)}/print`, {
+      method: "POST",
+      body: form,
+    });
+  },
+
+  printText(ip: string, payload: PrintTextPayload): Promise<PrintJobResponse> {
+    return request<PrintJobResponse>(`/api/printers/${encodeURIComponent(ip)}/print-text`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   },
 
   getLogs(limit = 80): Promise<ActivityLogEntry[]> {

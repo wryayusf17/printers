@@ -137,3 +137,52 @@ export interface PrinterUpdatePayload {
 
 export type FilterMode = "all" | "online" | "low_ink" | "cooldown" | "offline";
 export type SortMode = "name" | "ip" | "lowest_ink" | "pages";
+
+export type PaperSize = "a4" | "letter";
+export type ColorMode = "color" | "monochrome";
+export type DuplexMode = "one-sided" | "two-sided-long-edge" | "two-sided-short-edge";
+export type FitMode = "fit" | "fill";
+
+export interface PrinterCapabilities {
+  ip: string;
+  ipp_url: string | null;
+  document_formats: string[];
+  sides_supported: string[];
+  color_supported: boolean;
+  default_media: string;
+  max_copies: number;
+  supports_direct_pdf: boolean;
+  supports_pwg_raster: boolean;
+  supports_pcl: boolean;
+}
+
+export interface PrintFileOptions {
+  copies: number;
+  color_mode: ColorMode;
+  paper_size: PaperSize;
+  sides: DuplexMode;
+  page_range?: string;
+  fit_mode: FitMode;
+}
+
+export interface PrintTextPayload {
+  text: string;
+  title: string;
+  copies: number;
+  color_mode: ColorMode;
+  paper_size: PaperSize;
+  sides: DuplexMode;
+}
+
+export interface PrintJobResponse {
+  status: "success" | "error";
+  ip: string;
+  filename: string;
+  pages: number;
+  copies: number;
+  transport: string;
+  document_format: string;
+  job_id: number | null;
+  message: string;
+  printer: Printer | null;
+}

@@ -537,6 +537,13 @@ def scan_subnet(
         if not isinstance(network, ipaddress.IPv4Network):
             raise ValueError("Only IPv4 subnets are supported.")
 
+        est_hosts = max(1, network.num_addresses - 2) if network.num_addresses > 2 else network.num_addresses
+        if len(all_hosts) + est_hosts > config.max_subnet_hosts:
+            raise ValueError(
+                f"Target range contains {len(all_hosts) + est_hosts} hosts, exceeding safety limit ({config.max_subnet_hosts}). "
+                "Scan smaller ranges (e.g. /24 or comma-separated /24 subnets like '10.1.1.0/24, 10.1.2.0/24')."
+            )
+
         hosts = [str(ip) for ip in network.hosts()] if network.num_addresses > 1 else [str(network.network_address)]
         for h in hosts:
             if h not in seen_hosts:

@@ -10,7 +10,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -21,16 +21,28 @@ from app.models import (
     ActionResponse,
     ActivityLogEntry,
     AuthStatusResponse,
+    ColorMode,
     DiscoverRequest,
+    DuplexMode,
+    FitMode,
     HeadCleanRequest,
     LoginRequest,
     LoginResponse,
+    PaperSize,
+    PrinterCapabilitiesResponse,
     PrinterCreateRequest,
     PrinterResponse,
     PrinterUpdateRequest,
+    PrintJobResponse,
+    PrintTextRequest,
     RebootRequest,
     RuntimeSettings,
     SettingsResponse,
+)
+from app.print_service import (
+    get_printer_capabilities,
+    print_plain_text,
+    print_uploaded_file,
 )
 from app.printer_service import (
     probe_printer,
@@ -371,6 +383,79 @@ def create_app(
         if result.status == "cooldown":
             return JSONResponse(status_code=429, content=result.model_dump())
         return result
+
+    # ------------------------------------------------------------------
+    # Universal Document Printing (PDF, Images, DOCX, Text, Raw PCL/PS)
+    # ------------------------------------------------------------------
+
+    @app.get(
+        "/api/printers/{ip}/capabilities",
+        response_model=PrinterCapabilitiesResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    def printer_capabilities(ip: str) -> PrinterCapabilitiesResponse:
+        try:
+            clean_ip = validate_ipv4(ip)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return get_printer_capabilities(clean_ip, store=app_store)
+
+    @app.post(
+        "/api/printers/{ip}/print",
+        response_model=PrintJobResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def print_file_endpoint(
+        ip: str,
+        file: UploadFile = File(...),
+        copies: int = Form(default=1, ge=1, le=50),
+        color_mode: ColorMode = Form(default="color"),
+        paper_size: PaperSize = Form(default="a4"),
+        sides: DuplexMode = Form(default="one-sided"),
+        page_range: str | None = Form(default=None),
+        fit_mode: FitMode = Form(default="fit"),
+    ) -> PrintJobResponse:
+        try:
+            clean_ip = validate_ipv4(ip)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        content = await file.read()
+        filename = file.filename or "document"
+        return await asyncio.to_thread(
+            print_uploaded_file,
+            clean_ip,
+            app_store,
+            filename=filename,
+            content=content,
+            copies=copies,
+            color_mode=color_mode,
+            paper_size=paper_size,
+            sides=sides,
+            page_range=page_range,
+            fit_mode=fit_mode,
+        )
+
+    @app.post(
+        "/api/printers/{ip}/print-text",
+        response_model=PrintJobResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def print_text_endpoint(ip: str, body: PrintTextRequest) -> PrintJobResponse:
+        try:
+            clean_ip = validate_ipv4(ip)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return await asyncio.to_thread(
+            print_plain_text,
+            clean_ip,
+            app_store,
+            text=body.text,
+            title=body.title,
+            copies=body.copies,
+            color_mode=body.color_mode,
+            paper_size=body.paper_size,
+            sides=body.sides,
+        )
 
     # ------------------------------------------------------------------
     # Activity Logs, Settings & Demo Fleet

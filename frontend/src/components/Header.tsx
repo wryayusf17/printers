@@ -1,4 +1,5 @@
 import {
+  FileUp,
   History,
   LogOut,
   Plus,
@@ -12,7 +13,9 @@ interface HeaderProps {
   autoRefreshSeconds: number;
   logCount: number;
   authEnabled: boolean;
+  hasPrinters: boolean;
   onRefreshAll: () => void;
+  onOpenPrint: () => void;
   onOpenAdd: () => void;
   onOpenLogs: () => void;
   onOpenSettings: () => void;
@@ -24,7 +27,9 @@ export function Header({
   autoRefreshSeconds,
   logCount,
   authEnabled,
+  hasPrinters,
   onRefreshAll,
+  onOpenPrint,
   onOpenAdd,
   onOpenLogs,
   onOpenSettings,
@@ -42,7 +47,7 @@ export function Header({
               Printer Fleet Manager
             </h1>
             <p className="text-[11px] text-slate-400">
-              Epson &middot; Brother &middot; Canon &middot; Xerox &mdash; Live SNMP Ink &amp; Protected Maintenance
+              Epson &middot; Brother &middot; Canon &middot; Xerox &mdash; Print PDFs, Live SNMP Ink &amp; Maintenance
             </p>
           </div>
         </div>
@@ -68,11 +73,22 @@ export function Header({
 
           <button
             type="button"
+            onClick={onOpenPrint}
+            disabled={!hasPrinters}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed transition-colors"
+            title="Upload a PDF, image, document, or note and print to one or more printers"
+          >
+            <FileUp className="h-3.5 w-3.5" />
+            <span>Print File</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onOpenAdd}
             className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500 transition-colors"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>Add Printer</span>
+            <span className="hidden sm:inline">Add Printer</span>
           </button>
 
           <button
