@@ -1,10 +1,11 @@
 services:
-  epson-manager:
+  printer-manager:
     build: .
-    container_name: epson-printer-manager
-    restart: unless-stopped
+    image: epson-manager:latest
+    container_name: printer-fleet-manager
+    restart: always
     # Works out of the box on Windows/macOS Docker Desktop and Linux at http://localhost:8085.
-    # For Linux servers where you want mDNS multicast auto-discovery on the host LAN,
+    # For Linux servers where you want mDNS/ENPC broadcast auto-discovery on the host LAN,
     # comment out `ports:` below and uncomment `network_mode: host`.
     ports:
       - "8085:8085"
@@ -19,12 +20,11 @@ services:
       NOZZLE_CHECK_COOLDOWN_SECONDS: "60"
       REBOOT_COOLDOWN_SECONDS: "120"
       LOW_INK_THRESHOLD: "20"
+      # Optional: comma-separated VLAN subnets to auto-scan on startup & Auto-Discover All
+      # AUTO_SCAN_SUBNETS: "192.168.1.0/24,10.0.10.0/24"
       # Set a password before giving staff access:
       # DASHBOARD_PASSWORD: "change-me-strong-password"
       # Optional: start with simulated printers for testing:
       # DEMO_MODE: "false"
     volumes:
-      - epson_manager_data:/app/data
-
-volumes:
-  epson_manager_data:
+      - ./data:/app/data

@@ -1,94 +1,246 @@
-# Epson Network Printer Manager
+<div align="center">
 
-A self-hosted web dashboard (**FastAPI + React + TypeScript + Tailwind CSS**) that automatically discovers Epson network printers on your LAN or across VLANs, displays **live SNMP ink & maintenance box levels**, and runs **cooldown-protected maintenance actions** (Head Cleaning, Nozzle Check, and SNMP Reboot).
+# 🖨️ Printer Fleet Manager
 
-## Features
+**Self-hosted, multi-brand network printer dashboard for IT teams & homelabs.**  
+*Auto-discover Epson, Brother, Canon, Xerox & HP printers across LANs and VLANs, monitor live SNMP ink/toner/maintenance box levels, and run cooldown-protected head cleans, nozzle checks, test pages, and reboots — all from one browser tab.*
 
-- **Zero-Config Auto-Discovery**
-  - **mDNS / Bonjour (`zeroconf`)** automatically discovers printers broadcasting `_pdl-datastream._tcp.local.`, `_ipp._tcp.local.`, and `_printer._tcp.local.` on startup and on demand.
-  - **Parallel Subnet Scanner** scans remote VLANs/subnets (e.g. `192.168.1.0/24`) on TCP Port `9100` and pulls full SNMP model & supply telemetry.
-  - **Manual Add & Custom Aliases** for static IPs behind strict firewall rules.
-- **Live SNMP Ink Level Bars (Zero OS Dependencies)**
-  - Pure-Python ASN.1 BER SNMPv1/v2c UDP client (`app/snmp_client.py`) — works out of the box on Windows, Linux, macOS, and Docker without installing `net-snmp` (`snmpget`/`snmpset`).
-  - Reads RFC 3805 Printer-MIB `prtMarkerSuppliesTable` + `prtMarkerColorantTable` for color-coded ink levels, low/critical alerts, and **Maintenance Box / Waste Ink** remaining capacity.
-  - Pulls printer panel LCD text, health status, serial number, uptime, and lifetime page count.
-- **Cooldown Protection & 24h Safeguards**
-  - Backend-enforced, disk-persisted per-printer cooldowns (`HTTP 429 Too Many Requests` with atomic thread locking):
-    - **Head Cleaning:** 10 min default (`HEAD_CLEAN_COOLDOWN_SECONDS=600`)
-    - **Nozzle Check:** 1 min default (`NOZZLE_CHECK_COOLDOWN_SECONDS=60`)
-    - **SNMP Reboot:** 2 min default (`REBOOT_COOLDOWN_SECONDS=120`)
-  - Tracks 24-hour head-clean count per printer and warns staff if a printer has already run multiple clean cycles.
-  - Live ticking countdown timers in the React dashboard.
-- **Maintenance Actions**
-  - **Head Cleaning (`All`, `Black Only`, `Color Only`)** via raw ESC/P2 Remote Mode (`REMOTE1` + `CH`) over TCP `9100`.
-  - **Nozzle Check Pattern** via raw ESC/P2 Remote Mode (`REMOTE1` + `NC`) over TCP `9100`.
-  - **SNMP Reboot (`Cold Power-Cycle` / `Warm NVRAM Reset`)** via RFC 3805 `prtGeneralReset` (`1.3.6.1.2.1.43.5.1.1.3.1`).
-- **Offline-Ready & Optional Authentication**
-  - All React, CSS, and icon assets are bundled locally into `app/static/` (zero external CDN requests).
-  - Set `DASHBOARD_PASSWORD` to require sign-in before staff can trigger maintenance actions.
-  - Includes a safe **Simulated Demo Fleet** button in the UI for previewing ink bars and cooldowns without consuming real ink.
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-Backend-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![React](https://img.shields.io/badge/React_18-TypeScript-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-Offline_Bundled-06B6D4?logo=tailwindcss&logoColor=white)](https://tailwindcss.com/)
+[![Docker](https://img.shields.io/badge/Docker-Multi--Stage-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+[![Zero OS Deps](https://img.shields.io/badge/SNMP-Pure_Python_(No_net--snmp)-10B981)](#why-pure-python-snmp)
+
+[Features](#-highlights) •
+[Brand Support](#-supported-brands--protocols) •
+[Quick Start](#-quick-start) •
+[Architecture](#-how-it-works) •
+[Configuration](#%EF%B8%8F-configuration) •
+[API Reference](#-api-reference)
+
+</div>
 
 ---
 
-## Quick Start (Docker — Recommended)
+## 💡 Why This Exists
 
-### Linux Host (Full mDNS + Subnet Discovery)
+Managing dozens of office printers usually means juggling bloated vendor apps, walking from room to room to press tiny LCD buttons, or chasing staff who accidentally run print-head cleaning five times in a row and flood the maintenance box.
+
+**Printer Fleet Manager** replaces all of that with a single lightweight, self-hosted web app:
+
+- **No vendor drivers or `net-snmp` required** — speaks raw TCP `9100`, UDP `161` (pure-Python ASN.1 BER SNMP), UDP `3289` (Epson ENPC), UDP `3702` (WS-Discovery), and mDNS directly.
+- **No printer Web Admin logins needed** for daily maintenance — triggers native Epson ESC/P2 `REMOTE1`, Brother PJL `PURGE` / `PINCHKPRINT`, and Canon/Xerox/HP PCL5c diagnostic & cleaning sheets straight over Port `9100`.
+- **100% offline-ready** — all React, Tailwind CSS, and Lucide icon assets compile into a local static bundle with zero external CDN requests, ideal for air-gapped or clinic/corporate networks.
+
+> 💡 **Want to preview it safely before touching real printers?**  
+> Launch with `DEMO_MODE=true` (or click **Load Demo Fleet** in the UI) to test live ink bars, maintenance alerts, and cooldown timers on simulated Epson & Brother printers with zero network traffic.
+
+---
+
+## ✨ Highlights
+
+### 🔍 5-Protocol Auto-Discovery (LAN + Routed VLANs)
+Finds printers across flat `/16` networks and routed multi-VLAN offices in seconds by running five discovery protocols in parallel:
+1. **mDNS / Bonjour (`zeroconf`)** — `_pdl-datastream._tcp`, `_ipp._tcp`, `_ipps._tcp`, `_printer._tcp`, `_uscan._tcp`
+2. **Epson ENPC Broadcast (UDP `3289`)** — Epson's native `EPSONQ` discovery protocol (finds Epson units even when mDNS & SNMP are disabled)
+3. **SNMP Broadcast (UDP `161`)** — single-packet subnet broadcast filtered to Printer-MIB devices
+4. **WS-Discovery Multicast (UDP `3702`)** — discovers Windows/WSD network printers
+5. **Multi-VLAN Port `9100` Subnet Scanner** — scans comma-separated CIDRs (e.g. `10.0.10.0/24, 10.0.20.0/24`), persists **Saved Auto-Scan VLAN Subnets**, and auto-seeds remote printer VLANs from Windows Standard TCP/IP ports on first run
+
+### 📊 Deep Live Telemetry (Beyond Standard Printer-MIB)
+- **Live Color-Coded Ink, Toner & Drum Bars** with low (`≤ 20%`) and critical (`≤ 10%`) alerts
+- **Epson Maintenance Box %** parsed directly from Epson's `@BDC ST2` SNMP tunnel (`1.3.6.1.4.1.1248.1.2.2.44.1.1.2.1`) even when standard Printer-MIB omits it
+- **Brother Exact Ink Tank % & Model Names** decoded from Brother's proprietary `brInfoMaintenance` (`1.3.6.1.4.1.2435.2.3.9.4.2.1.5.5.8.0`) TLV hex bytes and `brInfoDeviceId` (`MDL:`) — solving Brother inkjets that only report `-3` ("some remaining") in standard Printer-MIB
+- **Fleet KPIs & Hardware Details:** Online count, low-ink alerts, active cooldowns, lifetime fleet page count, LCD panel status text, serial number, and uptime
+
+### 🛡️ Anti-Waste Cooldown Protection & Audit Log
+- **Backend-enforced, disk-persisted cooldown locks** (`HTTP 429 Too Many Requests` with atomic thread locking) survive container/server restarts and stop concurrent double-clicks across browser tabs
+  - Default cooldowns: **10 min** Head Clean · **1 min** Nozzle Check / Test Page · **2 min** Reboot (all live-tunable in Settings)
+- **Automatic rollback** on network errors so a failed send never locks out a button
+- **24-hour Head Clean counter** warns staff before running repeated ink-heavy cleaning cycles
+- **Live ticking `MM:SS` countdown timers** on every card + slide-over **Maintenance Activity Log**
+- **Optional Password Protection** (`DASHBOARD_PASSWORD` env var with HMAC-signed Bearer tokens)
+
+---
+
+## 🏷️ Supported Brands & Protocols
+
+| Brand | Live Ink / Toner | Waste / Maint. Box | Direct Clean / Maintenance (Port `9100`) | Direct Nozzle / Test Page (Port `9100`) | Remote Reboot (SNMP) |
+| --- | :---: | :---: | --- | --- | :---: |
+| **Epson** *(WorkForce Pro, EcoTank, Stylus)* | ✅ Printer-MIB | ✅ `@BDC ST2` % | ✅ ESC/P2 `REMOTE1 CH` *(All / Black / Color)* | ✅ ESC/P2 `REMOTE1 NC` + Form Feed + `JE` | ✅ `prtGeneralReset`* |
+| **Brother** *(DCP-T / InkTank, MFC-J, HL)* | ✅ `brInfoMaintenance` % | ✅ Printer-MIB | ✅ PJL `NORMAL` / `POWER` / `SUPERPOWERPURGE` *(All / Black / Color)* | ✅ PJL `EXECUTE PINCHKPRINT` | ✅ `prtGeneralReset`* |
+| **Canon** *(imageCLASS, imageRUNNER)* | ✅ Printer-MIB | ✅ Printer-MIB | ✅ PCL5c CMYK / Black Fuser Cleaning Sheet + `@PJL RESET` | ✅ PCL5c CMYK Diagnostic Sheet *(100/50/25%)* | ✅ `prtGeneralReset`* |
+| **Xerox / HP / Ricoh / Kyocera** | ✅ Printer-MIB | ✅ Printer-MIB | ✅ PCL5c Drum & Fuser Cleaning Sheet + `@PJL RESET` | ✅ PCL5c CMYK Diagnostic Sheet *(100/50/25%)* | ✅ `prtGeneralReset`* |
+
+*\*SNMP Reboot uses standard RFC 3805 `prtGeneralReset` (`1.3.6.1.2.1.43.5.1.1.3.1`, Cold=`4` / Warm=`5`; factory reset `6` is deliberately excluded). Printers that ship with SNMP set to Read-Only require enabling **SNMPv1/v2c Read/Write** in the printer's Web Config.*
+
+---
+
+## 🚀 Quick Start
+
+### Option 1: Docker Compose (Fastest)
 
 ```bash
+git clone https://github.com/<your-username>/<your-repo>.git
+cd <your-repo>
 docker compose up -d --build
 ```
 
-Open `http://<server-ip>:8085`.
+Open **`http://localhost:8085`**.
 
-> **Important:** On Linux, `network_mode: host` is required so mDNS multicast (`224.0.0.251:5353`) reaches the container.
+> **Linux Host mDNS Tip:** On Linux servers, comment out `ports:` and uncomment `network_mode: host` in [`docker-compose.yml`](docker-compose.yml) so mDNS/ENPC/SNMP broadcasts reach your physical LAN directly.  
+> On **Docker Desktop (Windows / macOS)**, keep `ports: ["8085:8085"]` and add your office subnets in **Settings → Saved Auto-Scan VLAN Subnets** (or run natively below for full LAN broadcast discovery).
 
-### Docker Desktop (Windows / macOS)
+### Option 2: Native Windows (1-Command Launcher + Full LAN Broadcast Discovery)
 
-Docker Desktop runs containers inside a VM where `--network host` cannot receive LAN mDNS broadcasts. Build and run with port mapping, then use the **Subnet Scanner** (e.g. `192.168.1.0/24`) or **Add Printer**:
+Requires Python 3.11+ (and Node.js 20+ if building the React frontend locally instead of via Docker):
 
-```bash
-docker build -t epson-manager .
-docker run -d --name epson-manager -p 8085:8085 -v epson_manager_data:/app/data epson-manager
-```
-
-Or run the FastAPI backend natively on Windows/macOS (below) to get instant mDNS discovery on the host network.
-
----
-
-## Local Development (Without Docker)
-
-### 1. Build the React Frontend
-
-```bash
+```powershell
+# 1. Build the React frontend once (if app/static is not built yet)
 cd frontend
 npm install
 npm run build
+cd ..
+
+# 2. Launch the dashboard
+.\start.ps1
 ```
 
-This compiles the React + TypeScript + Tailwind SPA directly into `app/static/`.
+Open **`http://localhost:8085`**.
 
-*(For live frontend HMR during development, run `npm run dev` on port `5173` — API calls to `/api` automatically proxy to `http://127.0.0.1:8085`.)*
-
-### 2. Run the FastAPI Backend
+### Option 3: Native Linux / macOS
 
 ```bash
-python -m venv .venv
-# Windows PowerShell:
-.\.venv\Scripts\Activate.ps1
-# Linux / macOS:
-# source .venv/bin/activate
+# 1. Build the React UI into app/static/
+cd frontend && npm install && npm run build && cd ..
 
+# 2. Start the FastAPI server
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 uvicorn app.main:app --host 0.0.0.0 --port 8085
 ```
 
-Or simply run `.\start.ps1` on Windows.
+### Instant Demo Mode (No Printers Required)
 
-Open `http://localhost:8085` (API docs at `http://localhost:8085/docs`).
+```bash
+DEMO_MODE=true uvicorn app.main:app --host 0.0.0.0 --port 8085
+```
 
 ---
 
-## Running Tests
+## 🧠 How It Works
+
+Web browsers cannot send raw TCP `9100` or UDP SNMP `161` packets directly for security reasons. The **FastAPI backend** acts as a local network gateway while the **React SPA** provides a responsive fleet operations UI:
+
+```mermaid
+flowchart LR
+    UI["React + TypeScript + Tailwind SPA<br/>(Offline-Bundled in app/static)"]
+    API["FastAPI Backend (:8085)<br/>Cooldown Locks · Auth · JSON Store"]
+    DISC["5-Protocol Auto-Discovery<br/>mDNS · ENPC 3289 · SNMP Bcast · WSD 3702 · Port 9100"]
+    SNMP["Pure-Python ASN.1 BER SNMP Client<br/>Printer-MIB · Epson ST2 · Brother brInfoMaintenance"]
+    RAW["Raw TCP 9100 Engine<br/>Epson ESC/P2 REMOTE1 · Brother PJL · PCL5c"]
+    FLEET["Network Printer Fleet<br/>Epson · Brother · Canon · Xerox · HP"]
+
+    UI <-->|"REST JSON + HTTP 429 Cooldowns"| API
+    API --> DISC
+    API --> SNMP
+    API --> RAW
+    DISC -->|"LAN + Saved VLANs"| FLEET
+    SNMP <-->|"UDP 161"| FLEET
+    RAW -->|"TCP 9100"| FLEET
+```
+
+### Why Pure-Python SNMP?
+Most Python printer projects either shell out to `snmpget`/`snmpset` (which breaks on Windows and bloats Docker images) or rely on heavy SNMP libraries that break across Python 3.12–3.15 upgrades. [`app/snmp_client.py`](app/snmp_client.py) implements RFC 1157/1905 ASN.1 BER encoding/decoding (`GET`, multi-OID `GET` with SNMPv1 fallback, `WALK`, and `SET`) in ~350 lines of standard-library Python—working identically on Windows, Linux, macOS, and Python 3.11–3.15 with **zero OS dependencies**.
+
+---
+
+## ⚙️ Configuration
+
+Copy [`.env.example`](.env.example) or set environment variables in [`docker-compose.yml`](docker-compose.yml):
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `HOST` | `0.0.0.0` | Bind address |
+| `PORT` | `8085` | HTTP server port |
+| `DATA_DIR` | `./data` | Persistent storage for printers, cooldowns, saved VLANs, and activity logs |
+| `DISCOVER_ON_STARTUP` | `true` | Run non-blocking auto-discovery in the background on startup |
+| `MDNS_TIMEOUT` | `3.0` | Discovery listen window (seconds) |
+| `SNMP_READ_COMMUNITY` | `public` | Default SNMP read community for ink/toner & status polling |
+| `SNMP_WRITE_COMMUNITY` | `private` | Default SNMP write community for remote reboots |
+| `HEAD_CLEAN_COOLDOWN_SECONDS` | `600` | Per-printer cooldown after a head clean / drum clean (seconds) |
+| `NOZZLE_CHECK_COOLDOWN_SECONDS` | `60` | Per-printer cooldown after a nozzle check / test page (seconds) |
+| `REBOOT_COOLDOWN_SECONDS` | `120` | Per-printer cooldown after an SNMP reboot (seconds) |
+| `LOW_INK_THRESHOLD` | `20` | Percentage threshold for Low Ink warning badges & filters |
+| `MAX_SUBNET_HOSTS` | `4094` | Safety limit on total IPs scanned per manual CIDR scan |
+| `DASHBOARD_PASSWORD` | *(empty)* | Set a password to require login before staff can access the dashboard |
+| `DEMO_MODE` | `false` | Pre-populate simulated printers on first startup |
+
+> **Security Note:** Before exposing this dashboard to general staff on a shared LAN, set `DASHBOARD_PASSWORD` (or place it behind Nginx/Caddy Basic Auth + HTTPS) so unauthorized users cannot trigger maintenance cycles or reboots.
+
+---
+
+## 📡 API Reference
+
+Interactive OpenAPI / Swagger documentation is built in at **`http://localhost:8085/docs`**.
+
+| Method & Endpoint | Description |
+| --- | --- |
+| `GET /api/health` | Health check & tracked printer count |
+| `GET /api/printers` | List all printers with live ink/toner telemetry & cooldown timers |
+| `POST /api/printers` | Manually probe & add a printer by IPv4 address |
+| `PATCH /api/printers/{ip}` | Update display name, port, or per-printer SNMP communities |
+| `DELETE /api/printers/{ip}` | Remove a printer from the dashboard |
+| `POST /api/printers/{ip}/refresh` | Re-poll SNMP ink levels & status for a single printer |
+| `POST /api/printers/refresh-all` | Re-poll all printers in parallel |
+| `POST /api/discover` | Run full 5-protocol LAN + saved VLAN discovery (or pass `?subnet=192.168.1.0/24`) |
+| `POST /api/printers/{ip}/head-clean` | Trigger vendor-appropriate Clean (`mode`: `all`/`black`/`color`, `strength`: `normal`/`strong`/`strongest`); returns `429` if cooling down |
+| `POST /api/printers/{ip}/nozzle-check` | Trigger Nozzle Check / Print Quality Check / PCL5c CMYK Test Page; returns `429` if cooling down |
+| `POST /api/printers/{ip}/reboot` | Trigger RFC 3805 SNMP reboot (`reset_type`: `cold`/`warm`); returns `429` if cooling down |
+| `GET /api/logs` & `DELETE /api/logs` | View or clear maintenance & discovery audit logs |
+| `GET /api/settings` & `PUT /api/settings` | Read or update cooldowns, thresholds, SNMP defaults, and saved VLAN subnets |
+| `POST /api/demo/load` & `DELETE /api/demo` | Load or clear simulated demo printers |
+
+---
+
+## 🛠️ Project Structure
+
+```text
+.
+├── app/
+│   ├── main.py              # FastAPI server, optional auth, static React SPA serving
+│   ├── config.py            # Environment configuration
+│   ├── models.py            # Pydantic v2 schemas
+│   ├── snmp_client.py       # Pure-Python ASN.1 BER SNMPv1/v2c client (zero OS deps)
+│   ├── discovery.py         # mDNS + Epson ENPC + SNMP Broadcast + WSD + Subnet Scanner
+│   ├── printer_service.py   # Ink telemetry (Printer-MIB, Epson ST2, Brother) & TCP 9100 / SNMP actions
+│   ├── store.py             # Thread-safe persistent JSON store, cooldown locks, logs & demo fleet
+│   └── static/              # Compiled offline React bundle (generated by Vite)
+├── frontend/                # React 18 + TypeScript + Vite + Tailwind CSS dashboard
+├── tests/                   # Unit & API integration tests (with live loopback UDP SNMP & TCP 9100 mocks)
+├── Dockerfile               # Multi-stage build (Node 22 -> Python 3.12-slim)
+├── docker-compose.yml       # Ready-to-run Docker Compose config
+├── start.ps1                # One-command Windows launcher
+└── requirements.txt
+```
+
+---
+
+## 🧪 Development & Testing
+
+### Frontend Live Dev Server (HMR)
+```bash
+# Terminal 1: FastAPI backend on :8085
+uvicorn app.main:app --reload --port 8085
+
+# Terminal 2: Vite dev server on :5173 (auto-proxies /api -> :8085)
+cd frontend && npm install && npm run dev
+```
+
+### Run Automated Test Suite
+The test suite includes live local UDP mock SNMP agents and loopback TCP `9100` servers to verify actual wire bytes (ASN.1 BER, Epson ESC/P2 `REMOTE1`, Brother PJL `PURGE`/`PINCHKPRINT`, Canon PCL5c, `HTTP 429` cooldown persistence, and authentication):
 
 ```bash
 pip install -r requirements-dev.txt
@@ -97,21 +249,8 @@ pytest -v
 
 ---
 
-## Configuration (Environment Variables)
+## 🤝 Contributing
 
-Copy `.env.example` or set these environment variables in `docker-compose.yml`:
+Contributions are welcome! If you have captures or protocol specs for additional printer models (e.g., HP InkTank, Canon PIXMA/MAXIFY inkjets, Kyocera/Ricoh private MIBs, or IPP-over-TLS workflows), feel free to open an issue or pull request.
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `PORT` | `8000` | HTTP server port |
-| `DATA_DIR` | `./data` | Persistent storage for printers, cooldowns, settings, and activity logs |
-| `DISCOVER_ON_STARTUP` | `true` | Run mDNS discovery automatically when server starts |
-| `MDNS_TIMEOUT` | `3.0` | Seconds to listen for mDNS broadcasts |
-| `SNMP_READ_COMMUNITY` | `public` | Default SNMP read community for ink & status queries |
-| `SNMP_WRITE_COMMUNITY` | `private` | Default SNMP write community for remote reboots |
-| `HEAD_CLEAN_COOLDOWN_SECONDS` | `600` | Cooldown lock after a head clean (seconds) |
-| `NOZZLE_CHECK_COOLDOWN_SECONDS` | `60` | Cooldown lock after a nozzle check (seconds) |
-| `REBOOT_COOLDOWN_SECONDS` | `120` | Cooldown lock after an SNMP reboot (seconds) |
-| `LOW_INK_THRESHOLD` | `20` | Percentage at or below which ink bars trigger Low Ink alerts |
-| `DASHBOARD_PASSWORD` | *(empty)* | Set a password to enable login authentication |
-| `DEMO_MODE` | `false` | Pre-load 3 simulated Epson printers on first start |
+If this project saved you a walk across the office, consider giving it a ⭐ on GitHub!

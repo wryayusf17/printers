@@ -24,6 +24,13 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_list(name: str) -> tuple[str, ...]:
+    raw = os.getenv(name, "")
+    if not raw.strip():
+        return ()
+    return tuple(part.strip() for part in raw.replace(";", ",").split(",") if part.strip())
+
+
 @dataclass(frozen=True)
 class AppConfig:
     host: str = os.getenv("HOST", "0.0.0.0")
@@ -44,6 +51,7 @@ class AppConfig:
     auth_secret: str = os.getenv("AUTH_SECRET", "")
     demo_mode: bool = _env_bool("DEMO_MODE", False)
     max_subnet_hosts: int = _env_int("MAX_SUBNET_HOSTS", 4094, minimum=1)
+    auto_scan_subnets: tuple[str, ...] = _env_list("AUTO_SCAN_SUBNETS")
 
 
 config = AppConfig()

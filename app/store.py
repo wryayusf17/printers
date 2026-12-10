@@ -56,8 +56,19 @@ class PrinterStore:
             low_ink_threshold=config.low_ink_threshold,
             snmp_read_community=config.snmp_read_community,
             snmp_write_community=config.snmp_write_community,
+            saved_subnets=list(config.auto_scan_subnets),
         )
         self._load()
+        if config.auto_scan_subnets:
+            merged = list(self._settings.saved_subnets)
+            changed = False
+            for cidr in config.auto_scan_subnets:
+                if cidr not in merged:
+                    merged.append(cidr)
+                    changed = True
+            if changed:
+                self._settings.saved_subnets = merged
+                self._save()
 
     # ------------------------------------------------------------------
     # Persistence
