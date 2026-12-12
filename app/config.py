@@ -52,6 +52,9 @@ class AppConfig:
     demo_mode: bool = _env_bool("DEMO_MODE", False)
     max_subnet_hosts: int = _env_int("MAX_SUBNET_HOSTS", 4094, minimum=1)
     auto_scan_subnets: tuple[str, ...] = _env_list("AUTO_SCAN_SUBNETS")
+    daily_head_clean_enabled: bool = _env_bool("DAILY_HEAD_CLEAN_ENABLED", False)
+    daily_head_clean_time: str = os.getenv("DAILY_HEAD_CLEAN_TIME", "08:00")
+    daily_head_clean_utc_offset: int = int(os.getenv("DAILY_HEAD_CLEAN_UTC_OFFSET", "0") or "0")
 
 
 config = AppConfig()

@@ -12,16 +12,20 @@ import {
 import { ApiError, api } from "./api/client";
 import { ActivityLogDrawer } from "./components/ActivityLogDrawer";
 import { AddPrinterModal } from "./components/AddPrinterModal";
+import { AutomationBanner } from "./components/AutomationBanner";
 import { ConfirmModal, type ConfirmDialogState } from "./components/ConfirmModal";
 import { DiscoveryBar } from "./components/DiscoveryBar";
 import { Header } from "./components/Header";
 import { LoginScreen } from "./components/LoginScreen";
 import { PrintModal } from "./components/PrintModal";
 import { PrinterCard } from "./components/PrinterCard";
+import { ScheduleModal } from "./components/ScheduleModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { StatsBar } from "./components/StatsBar";
 import type {
   ActivityLogEntry,
+  DailyHeadCleanSchedule,
+  DailyHeadCleanStatus,
   FilterMode,
   HeadCleanMode,
   HeadCleanStrength,
@@ -74,6 +78,7 @@ export default function App() {
 
   const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
   const [settings, setSettings] = useState<RuntimeSettings>(DEFAULT_SETTINGS);
+  const [automation, setAutomation] = useState<DailyHeadCleanStatus | null>(null);
 
   const [subnet, setSubnet] = useState("");
   const [search, setSearch] = useState("");
@@ -90,6 +95,7 @@ export default function App() {
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [editingPrinter, setEditingPrinter] = useState<Printer | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [printModalOpen, setPrintModalOpen] = useState(false);
   const [printTargetPrinter, setPrintTargetPrinter] = useState<Printer | null>(null);
@@ -124,14 +130,16 @@ export default function App() {
   const loadInitialData = useCallback(async () => {
     setLoading(true);
     try {
-      const [printerList, logList, runtimeSettings] = await Promise.all([
+      const [printerList, logList, runtimeSettings, dailyClean] = await Promise.all([
         api.listPrinters(),
         api.getLogs(80),
         api.getSettings(),
+        api.getDailyCleanAutomation(),
       ]);
       syncPrinters(printerList);
       setLogs(logList);
       setSettings(runtimeSettings);
+      setAutomation(dailyClean);
       setAuthEnabled(runtimeSettings.auth_enabled);
     } catch (err) {
       handleApiError(err, "Failed to load printers from backend");
@@ -241,9 +249,13 @@ export default function App() {
   const handleRefreshAll = async () => {
     setIsRefreshingAll(true);
     try {
-      const list = await api.refreshAllPrinters();
-      syncPrinters(list);
-      pushToast(`Refreshed telemetry for ${list.length} printer(s).`, "success");
+      const [refreshedList, dailyClean] = await Promise.all([
+        api.refreshAllPrinters(),
+        api.getDailyCleanAutomation(),
+      ]);
+      syncPrinters(refreshedList);
+      setAutomation(dailyClean);
+      pushToast(`Refreshed telemetry for ${refreshedList.length} printer(s).`, "success");
     } catch (err) {
       handleApiError(err, "Failed to refresh printers");
     } finally {
@@ -391,6 +403,58 @@ export default function App() {
     [pushToast, refreshLogs, replacePrinter]
   );
 
+  const handleToggleAutomation = async (enabled: boolean) => {
+    try {
+      const updated = await api.toggleDailyCleanAutomation(enabled);
+      setAutomation(updated);
+      await refreshLogs();
+      pushToast(
+        enabled
+          ? `Daily ${updated.schedule.time} head clean automation turned ON (${updated.next_run_local ?? "scheduled"}).`
+          : "Daily head clean automation turned OFF.",
+        "success"
+      );
+    } catch (err) {
+      handleApiError(err, "Failed to toggle daily head clean automation");
+    }
+  };
+
+  const handleSaveAutomationSchedule = async (schedule: DailyHeadCleanSchedule) => {
+    try {
+      const updated = await api.updateDailyCleanAutomation(schedule);
+      setAutomation(updated);
+      await refreshLogs();
+      const timesText = updated.schedule.times?.join(", ") || updated.schedule.time;
+      pushToast(
+        updated.schedule.enabled
+          ? `Schedule saved (${timesText}) — next run: ${updated.next_run_local ?? "scheduled"}.`
+          : `Schedule saved (${timesText}, currently OFF).`,
+        "success"
+      );
+    } catch (err) {
+      handleApiError(err, "Failed to save automation schedule");
+      throw err;
+    }
+  };
+
+  const handleRunAutomationNow = async () => {
+    try {
+      const updated = await api.runDailyCleanNow(false);
+      setAutomation(updated);
+      const refreshedList = await api.listPrinters();
+      syncPrinters(refreshedList);
+      await refreshLogs();
+      pushToast(
+        updated.last_run_summary || "Fleet head clean completed.",
+        updated.last_run_status === "error" || updated.last_run_status === "partial"
+          ? "error"
+          : "success"
+      );
+    } catch (err) {
+      handleApiError(err, "Failed to run fleet head clean");
+    }
+  };
+
   const handleClearLogs = async () => {
     try {
       await api.clearLogs();
@@ -482,7 +546,9 @@ export default function App() {
         logCount={logs.length}
         authEnabled={authEnabled}
         hasPrinters={printers.length > 0}
+        scheduleActive={Boolean(automation?.schedule.enabled)}
         onRefreshAll={handleRefreshAll}
+        onOpenSchedule={() => setScheduleOpen(true)}
         onOpenPrint={() => {
           setPrintTargetPrinter(null);
           setPrintModalOpen(true);
@@ -535,6 +601,16 @@ export default function App() {
         )}
 
         <StatsBar printers={printers} syncedAtMs={syncedAtMs} nowMs={nowMs} />
+
+        <AutomationBanner
+          automation={automation}
+          printers={printers}
+          nowMs={nowMs}
+          onToggle={handleToggleAutomation}
+          onSaveSchedule={handleSaveAutomationSchedule}
+          onOpenManage={() => setScheduleOpen(true)}
+          onRunNow={handleRunAutomationNow}
+        />
 
         <DiscoveryBar
           subnet={subnet}
@@ -691,6 +767,14 @@ export default function App() {
         onSave={handleSaveSettings}
         onLoadDemo={handleLoadDemo}
         onClearDemo={handleClearDemo}
+      />
+
+      <ScheduleModal
+        open={scheduleOpen}
+        automation={automation}
+        printers={printers}
+        onClose={() => setScheduleOpen(false)}
+        onSave={handleSaveAutomationSchedule}
       />
 
       <PrintModal

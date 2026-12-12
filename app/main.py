@@ -22,6 +22,9 @@ from app.models import (
     ActivityLogEntry,
     AuthStatusResponse,
     ColorMode,
+    DailyHeadCleanSchedule,
+    DailyHeadCleanStatusResponse,
+    DailyHeadCleanToggleRequest,
     DiscoverRequest,
     DuplexMode,
     FitMode,
@@ -44,6 +47,7 @@ from app.print_service import (
     print_plain_text,
     print_uploaded_file,
 )
+from app.scheduler import DailyHeadCleanScheduler, format_days_summary, format_utc_offset
 from app.printer_service import (
     probe_printer,
     refresh_all_printers,
@@ -85,8 +89,10 @@ def create_app(
     *,
     discover_on_startup: bool | None = None,
     dashboard_password: str | None = None,
+    enable_scheduler: bool = True,
 ) -> FastAPI:
     app_store = store or PrinterStore()
+    scheduler = DailyHeadCleanScheduler()
     auto_discover = config.discover_on_startup if discover_on_startup is None else discover_on_startup
     password = config.dashboard_password if dashboard_password is None else dashboard_password
 
@@ -131,17 +137,25 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         bg_task: asyncio.Task[None] | None = None
+        sched_stop = asyncio.Event()
+        sched_task: asyncio.Task[None] | None = None
         if config.demo_mode and not app_store.list_printers():
             app_store.load_demo_fleet()
         elif auto_discover:
             # Run discovery asynchronously in a worker thread so the HTTP server is ready immediately
             bg_task = asyncio.create_task(asyncio.to_thread(_run_startup_discovery))
+        if enable_scheduler:
+            sched_task = asyncio.create_task(scheduler.run_loop(app_store, sched_stop))
         yield
+        sched_stop.set()
+        if sched_task and not sched_task.done():
+            sched_task.cancel()
         if bg_task and not bg_task.done():
             bg_task.cancel()
 
-    app = FastAPI(title="Network Printer Fleet Manager", version="1.1.0", lifespan=lifespan)
+    app = FastAPI(title="Network Printer Fleet Manager", version="1.2.0", lifespan=lifespan)
     app.state.store = app_store
+    app.state.scheduler = scheduler
 
     app.add_middleware(
         CORSMiddleware,
@@ -455,6 +469,84 @@ def create_app(
             color_mode=body.color_mode,
             paper_size=body.paper_size,
             sides=body.sides,
+        )
+
+    # ------------------------------------------------------------------
+    # Scheduled Daily Head Clean Automation
+    # ------------------------------------------------------------------
+
+    @app.get(
+        "/api/automation/daily-clean",
+        response_model=DailyHeadCleanStatusResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    def get_daily_clean_automation() -> DailyHeadCleanStatusResponse:
+        return scheduler.get_status(app_store)
+
+    @app.put(
+        "/api/automation/daily-clean",
+        response_model=DailyHeadCleanStatusResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    def update_daily_clean_automation(
+        body: DailyHeadCleanSchedule,
+    ) -> DailyHeadCleanStatusResponse:
+        app_store.update_daily_clean_schedule(body)
+        tz_label = format_utc_offset(body.utc_offset_minutes)
+        times_label = ", ".join(body.times)
+        days_label = format_days_summary(body.days_of_week)
+        state_word = "ENABLED" if body.enabled else "DISABLED"
+        if body.target_ips:
+            scope_word = f"{len(body.target_ips)} selected printer(s)"
+        elif body.inkjet_only:
+            scope_word = "inkjets only"
+        else:
+            scope_word = "all online printers"
+        app_store.add_log(
+            "automation_config",
+            "success",
+            (
+                f"Scheduled head clean {state_word}: {times_label} ({tz_label}), {days_label}, "
+                f"{body.mode} / {body.strength}, {scope_word}."
+            ),
+        )
+        return scheduler.get_status(app_store)
+
+    @app.post(
+        "/api/automation/daily-clean/toggle",
+        response_model=DailyHeadCleanStatusResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    def toggle_daily_clean_automation(
+        body: DailyHeadCleanToggleRequest,
+    ) -> DailyHeadCleanStatusResponse:
+        state = app_store.set_daily_clean_enabled(body.enabled)
+        sched = state.schedule
+        tz_label = format_utc_offset(sched.utc_offset_minutes)
+        times_label = ", ".join(sched.times)
+        app_store.add_log(
+            "automation_config",
+            "success",
+            (
+                f"Scheduled head clean ({times_label} {tz_label}) "
+                f"{'enabled' if sched.enabled else 'turned OFF'}."
+            ),
+        )
+        return scheduler.get_status(app_store)
+
+    @app.post(
+        "/api/automation/daily-clean/run-now",
+        response_model=DailyHeadCleanStatusResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def run_daily_clean_now(
+        refresh: bool = Query(default=False),
+    ) -> DailyHeadCleanStatusResponse:
+        return await asyncio.to_thread(
+            scheduler.execute_fleet_clean,
+            app_store,
+            trigger="manual",
+            refresh_first=refresh,
         )
 
     # ------------------------------------------------------------------

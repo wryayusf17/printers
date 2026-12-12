@@ -15,7 +15,10 @@ from app.config import config
 from app.models import (
     ActionStatus,
     ActivityLogEntry,
+    AutomationRunStatus,
     CooldownStatus,
+    DailyHeadCleanSchedule,
+    DailyHeadCleanState,
     InkSupply,
     PrinterRecord,
     PrinterResponse,
@@ -58,6 +61,13 @@ class PrinterStore:
             snmp_write_community=config.snmp_write_community,
             saved_subnets=list(config.auto_scan_subnets),
         )
+        self._automation = DailyHeadCleanState(
+            schedule=DailyHeadCleanSchedule(
+                enabled=config.daily_head_clean_enabled,
+                time=config.daily_head_clean_time,
+                utc_offset_minutes=config.daily_head_clean_utc_offset,
+            )
+        )
         self._load()
         if config.auto_scan_subnets:
             merged = list(self._settings.saved_subnets)
@@ -87,6 +97,16 @@ class PrinterStore:
                     self._settings = RuntimeSettings(**raw["settings"])
                 except Exception:
                     pass
+            if isinstance(raw.get("automation"), dict):
+                try:
+                    loaded_auto = DailyHeadCleanState(**raw["automation"])
+                    if loaded_auto.last_run_date and not loaded_auto.last_run_slots:
+                        loaded_auto.last_run_slots = [
+                            f"{loaded_auto.last_run_date}@{loaded_auto.schedule.time}"
+                        ]
+                    self._automation = loaded_auto
+                except Exception:
+                    pass
             for ip, item in raw.get("printers", {}).items():
                 try:
                     rec = PrinterRecord(**item)
@@ -106,6 +126,7 @@ class PrinterStore:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "settings": self._settings.model_dump(),
+            "automation": self._automation.model_dump(),
             "printers": {ip: p.model_dump() for ip, p in self._printers.items()},
             "logs": [entry.model_dump() for entry in self._logs[: self.MAX_LOGS]],
         }
@@ -126,6 +147,56 @@ class PrinterStore:
             self._settings = new_settings.model_copy(deep=True)
             self._save()
             return self._settings.model_copy(deep=True)
+
+    # ------------------------------------------------------------------
+    # Scheduled Automation State
+    # ------------------------------------------------------------------
+
+    def get_automation_state(self) -> DailyHeadCleanState:
+        with self._lock:
+            return self._automation.model_copy(deep=True)
+
+    def update_daily_clean_schedule(self, schedule: DailyHeadCleanSchedule) -> DailyHeadCleanState:
+        with self._lock:
+            self._automation.schedule = schedule.model_copy(deep=True)
+            self._save()
+            return self._automation.model_copy(deep=True)
+
+    def set_daily_clean_enabled(self, enabled: bool) -> DailyHeadCleanState:
+        with self._lock:
+            self._automation.schedule.enabled = enabled
+            self._save()
+            return self._automation.model_copy(deep=True)
+
+    def record_daily_clean_run(
+        self,
+        *,
+        run_date: str | None,
+        run_slot: str | None = None,
+        status: AutomationRunStatus,
+        summary: str,
+        total: int,
+        succeeded: int,
+        failed: int,
+        skipped: int,
+        run_at: str | None = None,
+    ) -> DailyHeadCleanState:
+        with self._lock:
+            if run_date is not None:
+                self._automation.last_run_date = run_date
+            if run_slot is not None:
+                slots = [s for s in self._automation.last_run_slots if s != run_slot]
+                slots.append(run_slot)
+                self._automation.last_run_slots = slots[-30:]
+            self._automation.last_run_at = run_at or utc_now_iso()
+            self._automation.last_run_status = status
+            self._automation.last_run_summary = summary
+            self._automation.last_run_total = total
+            self._automation.last_run_succeeded = succeeded
+            self._automation.last_run_failed = failed
+            self._automation.last_run_skipped = skipped
+            self._save()
+            return self._automation.model_copy(deep=True)
 
     # ------------------------------------------------------------------
     # Cooldown calculation & atomic acquisition

@@ -1,4 +1,5 @@
 import {
+  Clock,
   FileUp,
   History,
   LogOut,
@@ -14,7 +15,9 @@ interface HeaderProps {
   logCount: number;
   authEnabled: boolean;
   hasPrinters: boolean;
+  scheduleActive: boolean;
   onRefreshAll: () => void;
+  onOpenSchedule: () => void;
   onOpenPrint: () => void;
   onOpenAdd: () => void;
   onOpenLogs: () => void;
@@ -28,7 +31,9 @@ export function Header({
   logCount,
   authEnabled,
   hasPrinters,
+  scheduleActive,
   onRefreshAll,
+  onOpenSchedule,
   onOpenPrint,
   onOpenAdd,
   onOpenLogs,
@@ -69,6 +74,21 @@ export function Header({
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isRefreshingAll ? "animate-spin text-cyan-400" : ""}`} />
             <span className="hidden sm:inline">Refresh All</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenSchedule}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors"
+            title="Manage scheduled head cleaning times, days & printers"
+          >
+            <span className="relative flex items-center">
+              <Clock className="h-3.5 w-3.5 text-cyan-400" />
+              {scheduleActive && (
+                <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              )}
+            </span>
+            <span className="hidden sm:inline">Schedule</span>
           </button>
 
           <button

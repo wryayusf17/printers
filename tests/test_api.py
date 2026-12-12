@@ -12,7 +12,12 @@ from app.store import PrinterStore
 
 def _make_client(tmp_path: Path, password: str = "") -> TestClient:
     store = PrinterStore(state_file=tmp_path / "state.json")
-    app = create_app(store=store, discover_on_startup=False, dashboard_password=password)
+    app = create_app(
+        store=store,
+        discover_on_startup=False,
+        dashboard_password=password,
+        enable_scheduler=False,
+    )
     return TestClient(app)
 
 
@@ -233,4 +238,64 @@ def test_print_file_and_text_endpoints(tmp_path: Path):
         # Activity logs record print_job entries
         logs = client.get("/api/logs").json()
         assert any(entry["action"] == "print_job" and entry["status"] == "success" for entry in logs)
+
+
+def test_daily_head_clean_automation_endpoints(tmp_path: Path):
+    with _make_client(tmp_path) as client:
+        client.post("/api/demo/load")
+
+        # Initial status
+        r0 = client.get("/api/automation/daily-clean")
+        assert r0.status_code == 200
+        d0 = r0.json()
+        assert d0["schedule"]["time"] == "08:00"
+        assert d0["schedule"]["mode"] == "all"
+        assert d0["schedule"]["strength"] == "normal"
+        assert d0["eligible_printers"] == 3
+
+        # Configure multi-time schedule + specific days & check server clock
+        r1 = client.put(
+            "/api/automation/daily-clean",
+            json={
+                "enabled": True,
+                "time": "08:00",
+                "times": ["14:00", "08:00"],
+                "days_of_week": [0, 1, 2, 3, 4, 5, 6],
+                "utc_offset_minutes": 180,
+                "mode": "all",
+                "strength": "normal",
+                "inkjet_only": True,
+                "target_ips": [],
+            },
+        )
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["schedule"]["enabled"] is True
+        assert d1["schedule"]["times"] == ["08:00", "14:00"]
+        assert d1["next_run_at"] is not None
+        assert d1["server_time_local"] is not None
+        assert "(UTC+03:00)" in d1["next_run_local"]
+
+        # Toggle switch OFF
+        r_off = client.post("/api/automation/daily-clean/toggle", json={"enabled": False})
+        assert r_off.status_code == 200
+        assert r_off.json()["schedule"]["enabled"] is False
+        assert r_off.json()["next_run_at"] is None
+
+        # Toggle switch ON again
+        r_on = client.post("/api/automation/daily-clean/toggle", json={"enabled": True})
+        assert r_on.status_code == 200
+        assert r_on.json()["schedule"]["enabled"] is True
+        assert r_on.json()["next_run_at"] is not None
+
+        # Manual Run Now across all 3 online demo inkjets
+        r_run = client.post("/api/automation/daily-clean/run-now")
+        assert r_run.status_code == 200
+        run_data = r_run.json()
+        assert run_data["last_run_status"] == "success"
+        assert run_data["last_run_succeeded"] == 3
+        assert run_data["last_run_total"] == 3
+
+        logs = client.get("/api/logs").json()
+        assert any(entry["action"] == "scheduled_head_clean" for entry in logs)
 

@@ -2,6 +2,8 @@ import type {
   ActionResponse,
   ActivityLogEntry,
   AuthStatus,
+  DailyHeadCleanSchedule,
+  DailyHeadCleanStatus,
   HeadCleanMode,
   HeadCleanStrength,
   Printer,
@@ -215,6 +217,31 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     });
+  },
+
+  getDailyCleanAutomation(): Promise<DailyHeadCleanStatus> {
+    return request<DailyHeadCleanStatus>("/api/automation/daily-clean");
+  },
+
+  updateDailyCleanAutomation(schedule: DailyHeadCleanSchedule): Promise<DailyHeadCleanStatus> {
+    return request<DailyHeadCleanStatus>("/api/automation/daily-clean", {
+      method: "PUT",
+      body: JSON.stringify(schedule),
+    });
+  },
+
+  toggleDailyCleanAutomation(enabled: boolean): Promise<DailyHeadCleanStatus> {
+    return request<DailyHeadCleanStatus>("/api/automation/daily-clean/toggle", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+  },
+
+  runDailyCleanNow(refresh = false): Promise<DailyHeadCleanStatus> {
+    return request<DailyHeadCleanStatus>(
+      `/api/automation/daily-clean/run-now?refresh=${refresh ? "true" : "false"}`,
+      { method: "POST" }
+    );
   },
 
   getLogs(limit = 80): Promise<ActivityLogEntry[]> {

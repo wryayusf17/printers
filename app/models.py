@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 import ipaddress
 
 
@@ -219,3 +219,116 @@ class PrintJobResponse(BaseModel):
     job_id: int | None = None
     message: str
     printer: PrinterResponse | None = None
+
+
+AutomationRunStatus = Literal["success", "partial", "error", "skipped"]
+
+
+def _normalize_hhmm(value: str) -> str:
+    cleaned = value.strip()
+    parts = cleaned.split(":")
+    if len(parts) != 2:
+        raise ValueError("Time must be in HH:MM 24-hour format (e.g. 08:00)")
+    try:
+        hh = int(parts[0])
+        mm = int(parts[1])
+    except ValueError as exc:
+        raise ValueError("Time must be in HH:MM 24-hour format (e.g. 08:00)") from exc
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError("Time must be between 00:00 and 23:59")
+    return f"{hh:02d}:{mm:02d}"
+
+
+class DailyHeadCleanSchedule(BaseModel):
+    enabled: bool = False
+    time: str = "08:00"  # Primary HH:MM (kept in sync with times[0] for backwards compatibility)
+    times: list[str] = Field(default_factory=list)  # Up to 12 daily HH:MM slots
+    days_of_week: list[int] = Field(default_factory=lambda: [0, 1, 2, 3, 4, 5, 6])  # 0=Mon .. 6=Sun
+    utc_offset_minutes: int = Field(default=0, ge=-720, le=840)
+    mode: HeadCleanMode = "all"
+    strength: HeadCleanStrength = "normal"
+    inkjet_only: bool = True
+    target_ips: list[str] = Field(default_factory=list)  # Empty = all online matching inkjet_only
+
+    @field_validator("time")
+    @classmethod
+    def validate_time(cls, value: str) -> str:
+        return _normalize_hhmm(value)
+
+    @field_validator("times")
+    @classmethod
+    def validate_times(cls, values: list[str]) -> list[str]:
+        normalized = sorted({_normalize_hhmm(v) for v in values if v and v.strip()})
+        if len(normalized) > 12:
+            raise ValueError("At most 12 scheduled times per day are supported.")
+        return normalized
+
+    @field_validator("days_of_week")
+    @classmethod
+    def validate_days_of_week(cls, values: list[int]) -> list[int]:
+        cleaned = sorted({int(d) for d in values})
+        if not cleaned:
+            raise ValueError("Select at least one day of the week.")
+        if any(d < 0 or d > 6 for d in cleaned):
+            raise ValueError("Days of week must be integers from 0 (Mon) to 6 (Sun).")
+        return cleaned
+
+    @field_validator("target_ips")
+    @classmethod
+    def validate_target_ips(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in values:
+            item = raw.strip()
+            if not item:
+                continue
+            try:
+                addr = str(ipaddress.IPv4Address(item))
+            except ValueError as exc:
+                raise ValueError(f"Invalid target printer IPv4 address: {item!r}") from exc
+            if addr not in seen:
+                seen.add(addr)
+                cleaned.append(addr)
+        return cleaned
+
+    @model_validator(mode="after")
+    def sync_time_and_times(self) -> "DailyHeadCleanSchedule":
+        if not self.times:
+            self.times = [self.time]
+        else:
+            self.time = self.times[0]
+        return self
+
+
+class DailyHeadCleanState(BaseModel):
+    schedule: DailyHeadCleanSchedule = Field(default_factory=DailyHeadCleanSchedule)
+    last_run_date: str | None = None  # YYYY-MM-DD in schedule's timezone
+    last_run_slots: list[str] = Field(default_factory=list)  # e.g. ["2026-12-12@08:00"]
+    last_run_at: str | None = None  # UTC ISO timestamp
+    last_run_status: AutomationRunStatus | None = None
+    last_run_summary: str | None = None
+    last_run_total: int = 0
+    last_run_succeeded: int = 0
+    last_run_failed: int = 0
+    last_run_skipped: int = 0
+
+
+class DailyHeadCleanToggleRequest(BaseModel):
+    enabled: bool
+
+
+class DailyHeadCleanStatusResponse(BaseModel):
+    schedule: DailyHeadCleanSchedule
+    running: bool = False
+    last_run_date: str | None = None
+    last_run_at: str | None = None
+    last_run_status: AutomationRunStatus | None = None
+    last_run_summary: str | None = None
+    last_run_total: int = 0
+    last_run_succeeded: int = 0
+    last_run_failed: int = 0
+    last_run_skipped: int = 0
+    next_run_at: str | None = None
+    next_run_local: str | None = None
+    server_time_local: str | None = None
+    eligible_printers: int = 0

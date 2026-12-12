@@ -186,3 +186,34 @@ export interface PrintJobResponse {
   message: string;
   printer: Printer | null;
 }
+
+export type AutomationRunStatus = "success" | "partial" | "error" | "skipped";
+
+export interface DailyHeadCleanSchedule {
+  enabled: boolean;
+  time: string;
+  times: string[];
+  days_of_week: number[];
+  utc_offset_minutes: number;
+  mode: HeadCleanMode;
+  strength: HeadCleanStrength;
+  inkjet_only: boolean;
+  target_ips: string[];
+}
+
+export interface DailyHeadCleanStatus {
+  schedule: DailyHeadCleanSchedule;
+  running: boolean;
+  last_run_date: string | null;
+  last_run_at: string | null;
+  last_run_status: AutomationRunStatus | null;
+  last_run_summary: string | null;
+  last_run_total: number;
+  last_run_succeeded: number;
+  last_run_failed: number;
+  last_run_skipped: number;
+  next_run_at: string | null;
+  next_run_local: string | null;
+  server_time_local: string | null;
+  eligible_printers: number;
+}
