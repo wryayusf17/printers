@@ -40,14 +40,22 @@ from app.models import (
     PrintTextRequest,
     RebootRequest,
     RuntimeSettings,
+    ScheduledPrintJobResponse,
+    ScheduledPrintJobUpsertRequest,
     SettingsResponse,
 )
 from app.print_service import (
     get_printer_capabilities,
     print_plain_text,
     print_uploaded_file,
+    validate_printable_file,
 )
-from app.scheduler import DailyHeadCleanScheduler, format_days_summary, format_utc_offset
+from app.scheduler import (
+    DailyHeadCleanScheduler,
+    ScheduledPrintRunner,
+    format_days_summary,
+    format_utc_offset,
+)
 from app.printer_service import (
     probe_printer,
     refresh_all_printers,
@@ -93,6 +101,7 @@ def create_app(
 ) -> FastAPI:
     app_store = store or PrinterStore()
     scheduler = DailyHeadCleanScheduler()
+    print_runner = ScheduledPrintRunner()
     auto_discover = config.discover_on_startup if discover_on_startup is None else discover_on_startup
     password = config.dashboard_password if dashboard_password is None else dashboard_password
 
@@ -145,7 +154,9 @@ def create_app(
             # Run discovery asynchronously in a worker thread so the HTTP server is ready immediately
             bg_task = asyncio.create_task(asyncio.to_thread(_run_startup_discovery))
         if enable_scheduler:
-            sched_task = asyncio.create_task(scheduler.run_loop(app_store, sched_stop))
+            sched_task = asyncio.create_task(
+                scheduler.run_loop(app_store, sched_stop, print_runner=print_runner)
+            )
         yield
         sched_stop.set()
         if sched_task and not sched_task.done():
@@ -153,9 +164,10 @@ def create_app(
         if bg_task and not bg_task.done():
             bg_task.cancel()
 
-    app = FastAPI(title="Network Printer Fleet Manager", version="1.2.0", lifespan=lifespan)
+    app = FastAPI(title="Network Printer Fleet Manager", version="1.3.0", lifespan=lifespan)
     app.state.store = app_store
     app.state.scheduler = scheduler
+    app.state.print_runner = print_runner
 
     app.add_middleware(
         CORSMiddleware,
@@ -548,6 +560,158 @@ def create_app(
             trigger="manual",
             refresh_first=refresh,
         )
+
+    # ------------------------------------------------------------------
+    # Scheduled File Printing Automation (1 or more files, Daily/Weekly)
+    # ------------------------------------------------------------------
+
+    @app.get(
+        "/api/automation/print-jobs",
+        response_model=list[ScheduledPrintJobResponse],
+        dependencies=[Depends(require_auth)],
+    )
+    def list_scheduled_print_jobs() -> list[ScheduledPrintJobResponse]:
+        return print_runner.list_responses(app_store)
+
+    @app.post(
+        "/api/automation/print-jobs",
+        response_model=ScheduledPrintJobResponse,
+        status_code=201,
+        dependencies=[Depends(require_auth)],
+    )
+    def create_scheduled_print_job(
+        body: ScheduledPrintJobUpsertRequest,
+    ) -> ScheduledPrintJobResponse:
+        created = app_store.create_print_job(body)
+        app_store.add_log(
+            "scheduled_print_config",
+            "success",
+            (
+                f"Created {created.frequency} print schedule '{created.name}' "
+                f"({', '.join(created.times)} {format_utc_offset(created.utc_offset_minutes)})."
+            ),
+        )
+        return print_runner.to_response(created)
+
+    @app.put(
+        "/api/automation/print-jobs/{job_id}",
+        response_model=ScheduledPrintJobResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    def update_scheduled_print_job(
+        job_id: str,
+        body: ScheduledPrintJobUpsertRequest,
+    ) -> ScheduledPrintJobResponse:
+        updated = app_store.update_print_job(job_id, body)
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"Print schedule '{job_id}' not found")
+        app_store.add_log(
+            "scheduled_print_config",
+            "success",
+            (
+                f"Updated {updated.frequency} print schedule '{updated.name}' "
+                f"({', '.join(updated.times)} {format_utc_offset(updated.utc_offset_minutes)}, "
+                f"{format_days_summary(updated.days_of_week)})."
+            ),
+        )
+        return print_runner.to_response(updated)
+
+    @app.post(
+        "/api/automation/print-jobs/{job_id}/toggle",
+        response_model=ScheduledPrintJobResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    def toggle_scheduled_print_job(
+        job_id: str,
+        body: DailyHeadCleanToggleRequest,
+    ) -> ScheduledPrintJobResponse:
+        updated = app_store.set_print_job_enabled(job_id, body.enabled)
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"Print schedule '{job_id}' not found")
+        app_store.add_log(
+            "scheduled_print_config",
+            "success",
+            f"Print schedule '{updated.name}' {'enabled' if updated.enabled else 'turned OFF'}.",
+        )
+        return print_runner.to_response(updated)
+
+    @app.delete(
+        "/api/automation/print-jobs/{job_id}",
+        dependencies=[Depends(require_auth)],
+    )
+    def delete_scheduled_print_job(job_id: str) -> dict[str, str]:
+        existing = app_store.get_print_job(job_id)
+        if not app_store.delete_print_job(job_id):
+            raise HTTPException(status_code=404, detail=f"Print schedule '{job_id}' not found")
+        app_store.add_log(
+            "scheduled_print_config",
+            "success",
+            f"Deleted print schedule '{existing.name if existing else job_id}'.",
+        )
+        return {"status": "deleted", "id": job_id}
+
+    @app.post(
+        "/api/automation/print-jobs/{job_id}/files",
+        response_model=ScheduledPrintJobResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def upload_scheduled_print_files(
+        job_id: str,
+        files: list[UploadFile] = File(...),
+    ) -> ScheduledPrintJobResponse:
+        if not app_store.get_print_job(job_id):
+            raise HTTPException(status_code=404, detail=f"Print schedule '{job_id}' not found")
+        if not files:
+            raise HTTPException(status_code=400, detail="At least one file is required.")
+
+        uploaded_names: list[str] = []
+        updated_job = None
+        for upload in files:
+            content = await upload.read()
+            fname = upload.filename or "document"
+            try:
+                await asyncio.to_thread(validate_printable_file, fname, content)
+                updated_job, meta = app_store.add_print_job_file(job_id, fname, content)
+                uploaded_names.append(meta.filename)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        assert updated_job is not None
+        app_store.add_log(
+            "scheduled_print_config",
+            "success",
+            f"Attached {len(uploaded_names)} file(s) to '{updated_job.name}': {', '.join(uploaded_names)}.",
+        )
+        return print_runner.to_response(updated_job)
+
+    @app.delete(
+        "/api/automation/print-jobs/{job_id}/files/{file_id}",
+        response_model=ScheduledPrintJobResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    def remove_scheduled_print_file(job_id: str, file_id: str) -> ScheduledPrintJobResponse:
+        updated = app_store.remove_print_job_file(job_id, file_id)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Print schedule or attached file not found")
+        return print_runner.to_response(updated)
+
+    @app.post(
+        "/api/automation/print-jobs/{job_id}/run-now",
+        response_model=ScheduledPrintJobResponse,
+        dependencies=[Depends(require_auth)],
+    )
+    async def run_scheduled_print_job_now(job_id: str) -> ScheduledPrintJobResponse:
+        res = await asyncio.to_thread(
+            print_runner.execute_job,
+            app_store,
+            job_id,
+            trigger="manual",
+        )
+        if not res:
+            raise HTTPException(status_code=404, detail=f"Print schedule '{job_id}' not found")
+        return res
 
     # ------------------------------------------------------------------
     # Activity Logs, Settings & Demo Fleet

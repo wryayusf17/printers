@@ -1,4 +1,5 @@
 import {
+  CalendarClock,
   Clock,
   FileUp,
   History,
@@ -9,13 +10,18 @@ import {
   Settings,
 } from "lucide-react";
 
+export type AppScreen = "fleet" | "print_schedules";
+
 interface HeaderProps {
+  activeScreen: AppScreen;
+  activePrintSchedulesCount: number;
   isRefreshingAll: boolean;
   autoRefreshSeconds: number;
   logCount: number;
   authEnabled: boolean;
   hasPrinters: boolean;
   scheduleActive: boolean;
+  onSelectScreen: (screen: AppScreen) => void;
   onRefreshAll: () => void;
   onOpenSchedule: () => void;
   onOpenPrint: () => void;
@@ -26,12 +32,15 @@ interface HeaderProps {
 }
 
 export function Header({
+  activeScreen,
+  activePrintSchedulesCount,
   isRefreshingAll,
   autoRefreshSeconds,
   logCount,
   authEnabled,
   hasPrinters,
   scheduleActive,
+  onSelectScreen,
   onRefreshAll,
   onOpenSchedule,
   onOpenPrint,
@@ -56,6 +65,48 @@ export function Header({
             </p>
           </div>
         </div>
+
+        {/* Screen Navigation Tabs */}
+        <nav
+          aria-label="Primary screens"
+          className="inline-flex items-center rounded-xl border border-slate-800 bg-slate-950/90 p-1 gap-1"
+        >
+          <button
+            type="button"
+            onClick={() => onSelectScreen("fleet")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+              activeScreen === "fleet"
+                ? "bg-slate-800 text-white shadow-sm"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Printer className="h-3.5 w-3.5 text-cyan-400" />
+            <span>Fleet</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectScreen("print_schedules")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+              activeScreen === "print_schedules"
+                ? "bg-cyan-600 text-white shadow-sm"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <CalendarClock className="h-3.5 w-3.5" />
+            <span>Print Schedules</span>
+            {activePrintSchedulesCount > 0 && (
+              <span
+                className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] ${
+                  activeScreen === "print_schedules"
+                    ? "bg-white/20 text-white"
+                    : "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
+                }`}
+              >
+                {activePrintSchedulesCount}
+              </span>
+            )}
+          </button>
+        </nav>
 
         <div className="flex items-center gap-2">
           {autoRefreshSeconds > 0 && (

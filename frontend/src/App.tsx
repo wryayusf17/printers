@@ -15,9 +15,10 @@ import { AddPrinterModal } from "./components/AddPrinterModal";
 import { AutomationBanner } from "./components/AutomationBanner";
 import { ConfirmModal, type ConfirmDialogState } from "./components/ConfirmModal";
 import { DiscoveryBar } from "./components/DiscoveryBar";
-import { Header } from "./components/Header";
+import { Header, type AppScreen } from "./components/Header";
 import { LoginScreen } from "./components/LoginScreen";
 import { PrintModal } from "./components/PrintModal";
+import { PrintSchedulesScreen } from "./components/PrintSchedulesScreen";
 import { PrinterCard } from "./components/PrinterCard";
 import { ScheduleModal } from "./components/ScheduleModal";
 import { SettingsModal } from "./components/SettingsModal";
@@ -36,6 +37,7 @@ import type {
   PrintJobResponse,
   RebootMode,
   RuntimeSettings,
+  ScheduledPrintJob,
   SortMode,
 } from "./types/printer";
 import { liveRemainingSeconds } from "./utils/format";
@@ -79,6 +81,10 @@ export default function App() {
   const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
   const [settings, setSettings] = useState<RuntimeSettings>(DEFAULT_SETTINGS);
   const [automation, setAutomation] = useState<DailyHeadCleanStatus | null>(null);
+  const [scheduledPrintJobs, setScheduledPrintJobs] = useState<ScheduledPrintJob[]>([]);
+  const [activeScreen, setActiveScreen] = useState<AppScreen>(() =>
+    window.location.pathname.startsWith("/print-schedules") ? "print_schedules" : "fleet"
+  );
 
   const [subnet, setSubnet] = useState("");
   const [search, setSearch] = useState("");
@@ -130,16 +136,18 @@ export default function App() {
   const loadInitialData = useCallback(async () => {
     setLoading(true);
     try {
-      const [printerList, logList, runtimeSettings, dailyClean] = await Promise.all([
+      const [printerList, logList, runtimeSettings, dailyClean, printJobsList] = await Promise.all([
         api.listPrinters(),
         api.getLogs(80),
         api.getSettings(),
         api.getDailyCleanAutomation(),
+        api.listScheduledPrintJobs(),
       ]);
       syncPrinters(printerList);
       setLogs(logList);
       setSettings(runtimeSettings);
       setAutomation(dailyClean);
+      setScheduledPrintJobs(printJobsList);
       setAuthEnabled(runtimeSettings.auth_enabled);
     } catch (err) {
       handleApiError(err, "Failed to load printers from backend");
@@ -147,6 +155,24 @@ export default function App() {
       setLoading(false);
     }
   }, [handleApiError, syncPrinters]);
+
+  const navigateScreen = useCallback((screen: AppScreen) => {
+    setActiveScreen(screen);
+    const targetPath = screen === "print_schedules" ? "/print-schedules" : "/";
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, "", targetPath);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setActiveScreen(
+        window.location.pathname.startsWith("/print-schedules") ? "print_schedules" : "fleet"
+      );
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   const refreshLogs = useCallback(async () => {
     try {
@@ -541,12 +567,15 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col">
       <Header
+        activeScreen={activeScreen}
+        activePrintSchedulesCount={scheduledPrintJobs.filter((j) => j.enabled).length}
         isRefreshingAll={isRefreshingAll}
         autoRefreshSeconds={settings.auto_refresh_seconds}
         logCount={logs.length}
         authEnabled={authEnabled}
         hasPrinters={printers.length > 0}
         scheduleActive={Boolean(automation?.schedule.enabled)}
+        onSelectScreen={navigateScreen}
         onRefreshAll={handleRefreshAll}
         onOpenSchedule={() => setScheduleOpen(true)}
         onOpenPrint={() => {
@@ -600,138 +629,151 @@ export default function App() {
           </div>
         )}
 
-        <StatsBar printers={printers} syncedAtMs={syncedAtMs} nowMs={nowMs} />
+        {activeScreen === "print_schedules" ? (
+          <PrintSchedulesScreen
+            jobs={scheduledPrintJobs}
+            printers={printers}
+            nowMs={nowMs}
+            onJobsChange={setScheduledPrintJobs}
+            onRefreshLogs={refreshLogs}
+            onNotify={pushToast}
+          />
+        ) : (
+          <>
+            <StatsBar printers={printers} syncedAtMs={syncedAtMs} nowMs={nowMs} />
 
-        <AutomationBanner
-          automation={automation}
-          printers={printers}
-          nowMs={nowMs}
-          onToggle={handleToggleAutomation}
-          onSaveSchedule={handleSaveAutomationSchedule}
-          onOpenManage={() => setScheduleOpen(true)}
-          onRunNow={handleRunAutomationNow}
-        />
+            <AutomationBanner
+              automation={automation}
+              printers={printers}
+              nowMs={nowMs}
+              onToggle={handleToggleAutomation}
+              onSaveSchedule={handleSaveAutomationSchedule}
+              onOpenManage={() => setScheduleOpen(true)}
+              onRunNow={handleRunAutomationNow}
+            />
 
-        <DiscoveryBar
-          subnet={subnet}
-          onSubnetChange={setSubnet}
-          isDiscovering={isDiscovering}
-          onScanMdns={() => void handleDiscover()}
-          onScanSubnet={() => void handleDiscover(subnet)}
-          search={search}
-          onSearchChange={setSearch}
-          filter={filter}
-          onFilterChange={setFilter}
-          vendorFilter={vendorFilter}
-          onVendorFilterChange={setVendorFilter}
-          vendorCounts={vendorCounts}
-          sort={sort}
-          onSortChange={setSort}
-          counts={filterCounts}
-        />
+            <DiscoveryBar
+              subnet={subnet}
+              onSubnetChange={setSubnet}
+              isDiscovering={isDiscovering}
+              onScanMdns={() => void handleDiscover()}
+              onScanSubnet={() => void handleDiscover(subnet)}
+              search={search}
+              onSearchChange={setSearch}
+              filter={filter}
+              onFilterChange={setFilter}
+              vendorFilter={vendorFilter}
+              onVendorFilterChange={setVendorFilter}
+              vendorCounts={vendorCounts}
+              sort={sort}
+              onSortChange={setSort}
+              counts={filterCounts}
+            />
 
-        {/* Fleet Grid */}
-        {loading ? (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {[1, 2, 3].map((n) => (
-              <div
-                key={n}
-                className="h-80 animate-pulse rounded-xl border border-slate-800 bg-slate-900/60"
-              />
-            ))}
-          </div>
-        ) : visiblePrinters.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-900/45 px-6 py-14 text-center space-y-4">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-slate-800/80 text-slate-400">
-              <PrinterIcon className="h-6 w-6" />
-            </div>
-            {printers.length === 0 ? (
-              <>
-                <div className="space-y-1">
-                  <h2 className="text-base font-semibold text-slate-100">
-                    No Epson printers discovered yet
-                  </h2>
-                  <p className="mx-auto max-w-md text-xs text-slate-400 leading-relaxed">
-                    Run mDNS auto-discovery on your local LAN, scan a remote VLAN subnet (Port 9100
-                    + SNMP), add an IP manually, or load a simulated demo fleet to test live ink
-                    bars and cooldown protection safely.
-                  </p>
+            {/* Fleet Grid */}
+            {loading ? (
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                {[1, 2, 3].map((n) => (
+                  <div
+                    key={n}
+                    className="h-80 animate-pulse rounded-xl border border-slate-800 bg-slate-900/60"
+                  />
+                ))}
+              </div>
+            ) : visiblePrinters.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-900/45 px-6 py-14 text-center space-y-4">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-slate-800/80 text-slate-400">
+                  <PrinterIcon className="h-6 w-6" />
                 </div>
-                <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => void handleDiscover()}
-                    disabled={isDiscovering}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
-                  >
-                    <Radar className="h-3.5 w-3.5" />
-                    Auto-Discover LAN
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingPrinter(null);
+                {printers.length === 0 ? (
+                  <>
+                    <div className="space-y-1">
+                      <h2 className="text-base font-semibold text-slate-100">
+                        No Epson printers discovered yet
+                      </h2>
+                      <p className="mx-auto max-w-md text-xs text-slate-400 leading-relaxed">
+                        Run mDNS auto-discovery on your local LAN, scan a remote VLAN subnet (Port
+                        9100 + SNMP), add an IP manually, or load a simulated demo fleet to test
+                        live ink bars and cooldown protection safely.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => void handleDiscover()}
+                        disabled={isDiscovering}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+                      >
+                        <Radar className="h-3.5 w-3.5" />
+                        Auto-Discover LAN
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingPrinter(null);
+                          setAddModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        Add by IP
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleLoadDemo()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-4 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/20"
+                      >
+                        <FlaskConical className="h-3.5 w-3.5" />
+                        Load Demo Fleet
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="space-y-2">
+                    <h2 className="text-sm font-semibold text-slate-200">
+                      No printers match your current filter
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFilter("all");
+                        setVendorFilter("all");
+                        setSearch("");
+                      }}
+                      className="text-xs font-medium text-cyan-400 hover:text-cyan-300"
+                    >
+                      Clear filters
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                {visiblePrinters.map((printer) => (
+                  <PrinterCard
+                    key={printer.ip}
+                    printer={printer}
+                    syncedAtMs={syncedAtMs}
+                    nowMs={nowMs}
+                    isBusy={Boolean(busyIps[printer.ip])}
+                    onRefresh={(ip) => void handleRefreshOne(ip)}
+                    onRequestPrint={(p) => {
+                      setPrintTargetPrinter(p);
+                      setPrintModalOpen(true);
+                    }}
+                    onRequestHeadClean={(p) => setConfirmDialog({ type: "head_clean", printer: p })}
+                    onRequestNozzleCheck={(p) => void handleNozzleCheck(p)}
+                    onRequestReboot={(p) => setConfirmDialog({ type: "reboot", printer: p })}
+                    onEdit={(p) => {
+                      setEditingPrinter(p);
                       setAddModalOpen(true);
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    Add by IP
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleLoadDemo()}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-4 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/20"
-                  >
-                    <FlaskConical className="h-3.5 w-3.5" />
-                    Load Demo Fleet
-                  </button>
-                </div>
-              </>
-            ) : (
-              <div className="space-y-2">
-                <h2 className="text-sm font-semibold text-slate-200">
-                  No printers match your current filter
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFilter("all");
-                    setVendorFilter("all");
-                    setSearch("");
-                  }}
-                  className="text-xs font-medium text-cyan-400 hover:text-cyan-300"
-                >
-                  Clear filters
-                </button>
+                    onDelete={(p) => setConfirmDialog({ type: "delete", printer: p })}
+                  />
+                ))}
               </div>
             )}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {visiblePrinters.map((printer) => (
-              <PrinterCard
-                key={printer.ip}
-                printer={printer}
-                syncedAtMs={syncedAtMs}
-                nowMs={nowMs}
-                isBusy={Boolean(busyIps[printer.ip])}
-                onRefresh={(ip) => void handleRefreshOne(ip)}
-                onRequestPrint={(p) => {
-                  setPrintTargetPrinter(p);
-                  setPrintModalOpen(true);
-                }}
-                onRequestHeadClean={(p) => setConfirmDialog({ type: "head_clean", printer: p })}
-                onRequestNozzleCheck={(p) => void handleNozzleCheck(p)}
-                onRequestReboot={(p) => setConfirmDialog({ type: "reboot", printer: p })}
-                onEdit={(p) => {
-                  setEditingPrinter(p);
-                  setAddModalOpen(true);
-                }}
-                onDelete={(p) => setConfirmDialog({ type: "delete", printer: p })}
-              />
-            ))}
-          </div>
+          </>
         )}
       </main>
 

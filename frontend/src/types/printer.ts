@@ -217,3 +217,43 @@ export interface DailyHeadCleanStatus {
   server_time_local: string | null;
   eligible_printers: number;
 }
+
+export type PrintScheduleFrequency = "daily" | "weekly";
+
+export interface ScheduledPrintFile {
+  id: string;
+  filename: string;
+  stored_name: string;
+  size_bytes: number;
+  uploaded_at: string;
+}
+
+export interface ScheduledPrintJobPayload {
+  name: string;
+  enabled: boolean;
+  frequency: PrintScheduleFrequency;
+  times: string[];
+  days_of_week: number[];
+  utc_offset_minutes: number;
+  target_ips: string[];
+  copies: number;
+  color_mode: ColorMode;
+  paper_size: PaperSize;
+  sides: DuplexMode;
+  page_range?: string | null;
+  fit_mode: FitMode;
+}
+
+export interface ScheduledPrintJob extends ScheduledPrintJobPayload {
+  id: string;
+  files: ScheduledPrintFile[];
+  created_at: string;
+  updated_at: string;
+  running: boolean;
+  last_run_at: string | null;
+  last_run_status: AutomationRunStatus | null;
+  last_run_summary: string | null;
+  next_run_at: string | null;
+  next_run_local: string | null;
+  server_time_local: string | null;
+}

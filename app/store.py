@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import threading
 import time
 import uuid
@@ -23,6 +25,9 @@ from app.models import (
     PrinterRecord,
     PrinterResponse,
     RuntimeSettings,
+    ScheduledPrintFile,
+    ScheduledPrintJob,
+    ScheduledPrintJobUpsertRequest,
 )
 
 
@@ -46,12 +51,15 @@ class PrinterStore:
     """Manages printers, cooldown locks, activity logs, and runtime settings."""
 
     MAX_LOGS = 200
+    MAX_FILES_PER_PRINT_JOB = 10
 
     def __init__(self, state_file: Path | None = None):
         self.state_file = state_file or (config.data_dir / "state.json")
+        self.scheduled_files_dir = self.state_file.parent / "scheduled_files"
         self._lock = threading.RLock()
         self._printers: dict[str, PrinterRecord] = {}
         self._logs: list[ActivityLogEntry] = []
+        self._print_jobs: dict[str, ScheduledPrintJob] = {}
         self._settings = RuntimeSettings(
             head_clean_cooldown_seconds=config.head_clean_cooldown_seconds,
             nozzle_check_cooldown_seconds=config.nozzle_check_cooldown_seconds,
@@ -121,12 +129,19 @@ class PrinterStore:
                 except Exception:
                     continue
             self._logs = self._logs[: self.MAX_LOGS]
+            for raw_job in raw.get("print_jobs", []):
+                try:
+                    job = ScheduledPrintJob(**raw_job)
+                    self._print_jobs[job.id] = job
+                except Exception:
+                    continue
 
     def _save(self) -> None:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "settings": self._settings.model_dump(),
             "automation": self._automation.model_dump(),
+            "print_jobs": [job.model_dump() for job in self._print_jobs.values()],
             "printers": {ip: p.model_dump() for ip, p in self._printers.items()},
             "logs": [entry.model_dump() for entry in self._logs[: self.MAX_LOGS]],
         }
@@ -197,6 +212,183 @@ class PrinterStore:
             self._automation.last_run_skipped = skipped
             self._save()
             return self._automation.model_copy(deep=True)
+
+    # ------------------------------------------------------------------
+    # Scheduled Print Jobs & Persistent Attached Files
+    # ------------------------------------------------------------------
+
+    def list_print_jobs(self) -> list[ScheduledPrintJob]:
+        with self._lock:
+            jobs = sorted(
+                self._print_jobs.values(),
+                key=lambda j: (not j.enabled, j.created_at),
+            )
+            return [j.model_copy(deep=True) for j in jobs]
+
+    def get_print_job(self, job_id: str) -> ScheduledPrintJob | None:
+        with self._lock:
+            job = self._print_jobs.get(job_id)
+            return job.model_copy(deep=True) if job else None
+
+    def create_print_job(self, req: ScheduledPrintJobUpsertRequest) -> ScheduledPrintJob:
+        with self._lock:
+            now_iso = utc_now_iso()
+            job = ScheduledPrintJob(
+                id=uuid.uuid4().hex[:12],
+                name=req.name,
+                enabled=req.enabled,
+                frequency=req.frequency,
+                times=list(req.times),
+                days_of_week=list(req.days_of_week),
+                utc_offset_minutes=req.utc_offset_minutes,
+                target_ips=list(req.target_ips),
+                copies=req.copies,
+                color_mode=req.color_mode,
+                paper_size=req.paper_size,
+                sides=req.sides,
+                page_range=req.page_range.strip() if req.page_range and req.page_range.strip() else None,
+                fit_mode=req.fit_mode,
+                files=[],
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+            self._print_jobs[job.id] = job
+            self._save()
+            return job.model_copy(deep=True)
+
+    def update_print_job(
+        self, job_id: str, req: ScheduledPrintJobUpsertRequest
+    ) -> ScheduledPrintJob | None:
+        with self._lock:
+            existing = self._print_jobs.get(job_id)
+            if not existing:
+                return None
+            updated = existing.model_copy(
+                update={
+                    "name": req.name,
+                    "enabled": req.enabled,
+                    "frequency": req.frequency,
+                    "times": list(req.times),
+                    "days_of_week": list(req.days_of_week),
+                    "utc_offset_minutes": req.utc_offset_minutes,
+                    "target_ips": list(req.target_ips),
+                    "copies": req.copies,
+                    "color_mode": req.color_mode,
+                    "paper_size": req.paper_size,
+                    "sides": req.sides,
+                    "page_range": req.page_range.strip()
+                    if req.page_range and req.page_range.strip()
+                    else None,
+                    "fit_mode": req.fit_mode,
+                    "updated_at": utc_now_iso(),
+                }
+            )
+            self._print_jobs[job_id] = updated
+            self._save()
+            return updated.model_copy(deep=True)
+
+    def set_print_job_enabled(self, job_id: str, enabled: bool) -> ScheduledPrintJob | None:
+        with self._lock:
+            existing = self._print_jobs.get(job_id)
+            if not existing:
+                return None
+            existing.enabled = enabled
+            existing.updated_at = utc_now_iso()
+            self._save()
+            return existing.model_copy(deep=True)
+
+    def get_print_job_file_path(self, job_id: str, stored_name: str) -> Path:
+        safe_job = re.sub(r"[^a-zA-Z0-9_-]", "", job_id)
+        safe_file = Path(stored_name).name
+        return self.scheduled_files_dir / safe_job / safe_file
+
+    def add_print_job_file(
+        self, job_id: str, filename: str, content: bytes
+    ) -> tuple[ScheduledPrintJob, ScheduledPrintFile]:
+        with self._lock:
+            job = self._print_jobs.get(job_id)
+            if not job:
+                raise KeyError(f"Scheduled print job '{job_id}' not found")
+            if len(job.files) >= self.MAX_FILES_PER_PRINT_JOB:
+                raise ValueError(
+                    f"Maximum of {self.MAX_FILES_PER_PRINT_JOB} files per print schedule reached."
+                )
+            safe_display = Path(filename or "document").name
+            file_id = uuid.uuid4().hex[:10]
+            ext = re.sub(r"[^a-zA-Z0-9.]", "", Path(safe_display).suffix.lower())[:12]
+            stored_name = f"{file_id}{ext}"
+            dest_path = self.get_print_job_file_path(job_id, stored_name)
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(content)
+
+            meta = ScheduledPrintFile(
+                id=file_id,
+                filename=safe_display,
+                stored_name=stored_name,
+                size_bytes=len(content),
+                uploaded_at=utc_now_iso(),
+            )
+            job.files.append(meta)
+            job.updated_at = utc_now_iso()
+            self._save()
+            return job.model_copy(deep=True), meta.model_copy(deep=True)
+
+    def remove_print_job_file(self, job_id: str, file_id: str) -> ScheduledPrintJob | None:
+        with self._lock:
+            job = self._print_jobs.get(job_id)
+            if not job:
+                return None
+            target = next((f for f in job.files if f.id == file_id), None)
+            if not target:
+                return None
+            file_path = self.get_print_job_file_path(job_id, target.stored_name)
+            try:
+                if file_path.is_file():
+                    file_path.unlink()
+            except OSError:
+                pass
+            job.files = [f for f in job.files if f.id != file_id]
+            job.updated_at = utc_now_iso()
+            self._save()
+            return job.model_copy(deep=True)
+
+    def delete_print_job(self, job_id: str) -> bool:
+        with self._lock:
+            if job_id not in self._print_jobs:
+                return False
+            del self._print_jobs[job_id]
+            safe_job = re.sub(r"[^a-zA-Z0-9_-]", "", job_id)
+            job_dir = self.scheduled_files_dir / safe_job
+            try:
+                if job_dir.exists():
+                    shutil.rmtree(job_dir, ignore_errors=True)
+            except OSError:
+                pass
+            self._save()
+            return True
+
+    def record_print_job_run(
+        self,
+        job_id: str,
+        *,
+        run_slot: str | None = None,
+        status: AutomationRunStatus,
+        summary: str,
+        run_at: str | None = None,
+    ) -> ScheduledPrintJob | None:
+        with self._lock:
+            job = self._print_jobs.get(job_id)
+            if not job:
+                return None
+            if run_slot is not None:
+                slots = [s for s in job.last_run_slots if s != run_slot]
+                slots.append(run_slot)
+                job.last_run_slots = slots[-30:]
+            job.last_run_at = run_at or utc_now_iso()
+            job.last_run_status = status
+            job.last_run_summary = summary
+            self._save()
+            return job.model_copy(deep=True)
 
     # ------------------------------------------------------------------
     # Cooldown calculation & atomic acquisition

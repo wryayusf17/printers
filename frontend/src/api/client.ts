@@ -15,6 +15,8 @@ import type {
   PrintTextPayload,
   RebootMode,
   RuntimeSettings,
+  ScheduledPrintJob,
+  ScheduledPrintJobPayload,
 } from "../types/printer";
 
 const TOKEN_STORAGE_KEY = "epson_manager_token";
@@ -240,6 +242,71 @@ export const api = {
   runDailyCleanNow(refresh = false): Promise<DailyHeadCleanStatus> {
     return request<DailyHeadCleanStatus>(
       `/api/automation/daily-clean/run-now?refresh=${refresh ? "true" : "false"}`,
+      { method: "POST" }
+    );
+  },
+
+  listScheduledPrintJobs(): Promise<ScheduledPrintJob[]> {
+    return request<ScheduledPrintJob[]>("/api/automation/print-jobs");
+  },
+
+  createScheduledPrintJob(payload: ScheduledPrintJobPayload): Promise<ScheduledPrintJob> {
+    return request<ScheduledPrintJob>("/api/automation/print-jobs", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateScheduledPrintJob(
+    jobId: string,
+    payload: ScheduledPrintJobPayload
+  ): Promise<ScheduledPrintJob> {
+    return request<ScheduledPrintJob>(`/api/automation/print-jobs/${encodeURIComponent(jobId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  toggleScheduledPrintJob(jobId: string, enabled: boolean): Promise<ScheduledPrintJob> {
+    return request<ScheduledPrintJob>(
+      `/api/automation/print-jobs/${encodeURIComponent(jobId)}/toggle`,
+      {
+        method: "POST",
+        body: JSON.stringify({ enabled }),
+      }
+    );
+  },
+
+  deleteScheduledPrintJob(jobId: string): Promise<{ status: string; id: string }> {
+    return request(`/api/automation/print-jobs/${encodeURIComponent(jobId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  uploadScheduledPrintFiles(jobId: string, files: File[]): Promise<ScheduledPrintJob> {
+    const form = new FormData();
+    for (const file of files) {
+      form.append("files", file, file.name);
+    }
+    return request<ScheduledPrintJob>(
+      `/api/automation/print-jobs/${encodeURIComponent(jobId)}/files`,
+      {
+        method: "POST",
+        body: form,
+      }
+    );
+  },
+
+  removeScheduledPrintFile(jobId: string, fileId: string): Promise<ScheduledPrintJob> {
+    return request<ScheduledPrintJob>(
+      `/api/automation/print-jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(fileId)}`,
+      { method: "DELETE" }
+    );
+  },
+
+  runScheduledPrintJobNow(jobId: string): Promise<ScheduledPrintJob> {
+    return request<ScheduledPrintJob>(
+      `/api/automation/print-jobs/${encodeURIComponent(jobId)}/run-now`,
       { method: "POST" }
     );
   },

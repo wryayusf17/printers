@@ -18,7 +18,10 @@ from app.models import (
     DailyHeadCleanState,
     DailyHeadCleanStatusResponse,
     PrinterResponse,
+    ScheduledPrintJob,
+    ScheduledPrintJobResponse,
 )
+from app.print_service import print_uploaded_file
 from app.printer_service import refresh_all_printers, trigger_head_clean
 from app.store import PrinterStore
 
@@ -368,8 +371,9 @@ class DailyHeadCleanScheduler:
         stop_event: asyncio.Event,
         *,
         poll_seconds: float = 15.0,
+        print_runner: "ScheduledPrintRunner | None" = None,
     ) -> None:
-        """Asyncio background loop that checks the schedule every `poll_seconds`."""
+        """Asyncio background loop checking both head-clean & scheduled print jobs."""
         while not stop_event.is_set():
             try:
                 state = store.get_automation_state()
@@ -390,7 +394,270 @@ class DailyHeadCleanScheduler:
                 except Exception:
                     pass
 
+            if print_runner is not None:
+                try:
+                    for job in store.list_print_jobs():
+                        due_print_slot = find_due_print_job_slot(job)
+                        if due_print_slot is not None:
+                            await asyncio.to_thread(
+                                print_runner.execute_job,
+                                store,
+                                job.id,
+                                trigger="scheduled",
+                                run_slot=due_print_slot,
+                            )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    try:
+                        store.add_log("scheduled_print", "error", f"Print scheduler tick error: {exc}")
+                    except Exception:
+                        pass
+
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=poll_seconds)
             except asyncio.TimeoutError:
                 continue
+
+
+# ---------------------------------------------------------------------------
+# Scheduled File Printing Runner (1 or multiple files, Daily or Weekly)
+# ---------------------------------------------------------------------------
+
+
+def _job_as_schedule(job: ScheduledPrintJob) -> DailyHeadCleanSchedule:
+    days = [0, 1, 2, 3, 4, 5, 6] if job.frequency == "daily" else job.days_of_week
+    return DailyHeadCleanSchedule(
+        enabled=job.enabled,
+        time=job.times[0],
+        times=list(job.times),
+        days_of_week=list(days),
+        utc_offset_minutes=job.utc_offset_minutes,
+    )
+
+
+def compute_print_job_next_run(
+    job: ScheduledPrintJob,
+    now_utc: datetime | None = None,
+) -> tuple[str | None, str | None]:
+    if not job.enabled or not job.files or not job.target_ips:
+        return None, None
+    return compute_next_run(
+        _job_as_schedule(job),
+        None,
+        now_utc=now_utc,
+        last_run_slots=job.last_run_slots,
+    )
+
+
+def find_due_print_job_slot(
+    job: ScheduledPrintJob,
+    now_utc: datetime | None = None,
+    catchup_minutes: int = CATCHUP_WINDOW_MINUTES,
+) -> str | None:
+    if not job.enabled or not job.files or not job.target_ips:
+        return None
+    temp_state = DailyHeadCleanState(
+        schedule=_job_as_schedule(job),
+        last_run_slots=list(job.last_run_slots),
+    )
+    return find_due_slot(temp_state, now_utc=now_utc, catchup_minutes=catchup_minutes)
+
+
+class ScheduledPrintRunner:
+    """Executes scheduled multi-file print jobs across one or more target printers."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._running_ids: set[str] = set()
+
+    def is_job_running(self, job_id: str) -> bool:
+        with self._guard:
+            return job_id in self._running_ids
+
+    def to_response(
+        self,
+        job: ScheduledPrintJob,
+        now_utc: datetime | None = None,
+    ) -> ScheduledPrintJobResponse:
+        now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        tz = _schedule_tz(job.utc_offset_minutes)
+        local_now = now.astimezone(tz)
+        server_local = f"{local_now.strftime('%Y-%m-%d %H:%M')} ({format_utc_offset(job.utc_offset_minutes)})"
+        next_iso, next_local = compute_print_job_next_run(job, now_utc=now)
+        return ScheduledPrintJobResponse(
+            id=job.id,
+            name=job.name,
+            enabled=job.enabled,
+            frequency=job.frequency,
+            times=job.times,
+            days_of_week=job.days_of_week,
+            utc_offset_minutes=job.utc_offset_minutes,
+            target_ips=job.target_ips,
+            copies=job.copies,
+            color_mode=job.color_mode,
+            paper_size=job.paper_size,
+            sides=job.sides,
+            page_range=job.page_range,
+            fit_mode=job.fit_mode,
+            files=job.files,
+            created_at=job.created_at,
+            updated_at=job.updated_at,
+            running=self.is_job_running(job.id),
+            last_run_at=job.last_run_at,
+            last_run_status=job.last_run_status,
+            last_run_summary=job.last_run_summary,
+            next_run_at=next_iso,
+            next_run_local=next_local,
+            server_time_local=server_local,
+        )
+
+    def list_responses(
+        self, store: PrinterStore, now_utc: datetime | None = None
+    ) -> list[ScheduledPrintJobResponse]:
+        return [self.to_response(job, now_utc=now_utc) for job in store.list_print_jobs()]
+
+    def execute_job(
+        self,
+        store: PrinterStore,
+        job_id: str,
+        *,
+        trigger: Literal["scheduled", "manual"] = "scheduled",
+        now_utc: datetime | None = None,
+        run_slot: str | None = None,
+    ) -> ScheduledPrintJobResponse | None:
+        job = store.get_print_job(job_id)
+        if not job:
+            return None
+
+        with self._guard:
+            if job_id in self._running_ids:
+                return self.to_response(job, now_utc=now_utc)
+            self._running_ids.add(job_id)
+
+        try:
+            now = now_utc or datetime.now(timezone.utc)
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=timezone.utc)
+            local_today = now.astimezone(_schedule_tz(job.utc_offset_minutes)).strftime("%Y-%m-%d")
+
+            effective_slot = run_slot
+            if trigger == "scheduled" and effective_slot is None:
+                effective_slot = find_due_print_job_slot(job, now_utc=now) or f"{local_today}@{job.times[0]}"
+
+            label = "Scheduled" if trigger == "scheduled" else "Manual"
+            if not job.files:
+                summary = f"{label} print '{job.name}': skipped (no files attached)."
+                updated = store.record_print_job_run(
+                    job.id,
+                    run_slot=effective_slot if trigger == "scheduled" else None,
+                    status="skipped",
+                    summary=summary,
+                    run_at=now.isoformat(),
+                )
+                store.add_log("scheduled_print", "error", summary)
+                return self.to_response(updated or job, now_utc=now)
+
+            if not job.target_ips:
+                summary = f"{label} print '{job.name}': skipped (no target printers selected)."
+                updated = store.record_print_job_run(
+                    job.id,
+                    run_slot=effective_slot if trigger == "scheduled" else None,
+                    status="skipped",
+                    summary=summary,
+                    run_at=now.isoformat(),
+                )
+                store.add_log("scheduled_print", "error", summary)
+                return self.to_response(updated or job, now_utc=now)
+
+            # Read attached file bytes from disk once before fanning out to printers
+            loaded_files: list[tuple[str, bytes]] = []
+            missing_files: list[str] = []
+            for meta in job.files:
+                fpath = store.get_print_job_file_path(job.id, meta.stored_name)
+                if fpath.is_file():
+                    loaded_files.append((meta.filename, fpath.read_bytes()))
+                else:
+                    missing_files.append(meta.filename)
+
+            if not loaded_files:
+                summary = (
+                    f"{label} print '{job.name}': attached file(s) missing on disk "
+                    f"({', '.join(missing_files)})."
+                )
+                updated = store.record_print_job_run(
+                    job.id,
+                    run_slot=effective_slot if trigger == "scheduled" else None,
+                    status="error",
+                    summary=summary,
+                    run_at=now.isoformat(),
+                )
+                store.add_log("scheduled_print", "error", summary)
+                return self.to_response(updated or job, now_utc=now)
+
+            # Print files sequentially per printer (preserving file #1 -> #2 order), concurrent across printers
+            def _print_for_printer(target_ip: str) -> tuple[int, int]:
+                ok = 0
+                fail = 0
+                for fname, fbytes in loaded_files:
+                    res = print_uploaded_file(
+                        target_ip,
+                        store,
+                        filename=fname,
+                        content=fbytes,
+                        copies=job.copies,
+                        color_mode=job.color_mode,
+                        paper_size=job.paper_size,
+                        sides=job.sides,
+                        page_range=job.page_range,
+                        fit_mode=job.fit_mode,
+                    )
+                    if res.status == "success":
+                        ok += 1
+                    else:
+                        fail += 1
+                return ok, fail
+
+            total_ok = 0
+            total_fail = len(missing_files) * len(job.target_ips)
+            with ThreadPoolExecutor(max_workers=min(4, len(job.target_ips))) as pool:
+                for ok_c, fail_c in pool.map(_print_for_printer, job.target_ips):
+                    total_ok += ok_c
+                    total_fail += fail_c
+
+            total_dispatches = total_ok + total_fail
+            if total_fail == 0 and total_ok > 0:
+                run_status: AutomationRunStatus = "success"
+                log_status: Literal["success", "error", "cooldown"] = "success"
+                summary = (
+                    f"{label} print '{job.name}': printed {len(loaded_files)} file(s) "
+                    f"x{job.copies} on {len(job.target_ips)} printer(s) ({total_ok}/{total_dispatches} OK)."
+                )
+            elif total_ok > 0:
+                run_status = "partial"
+                log_status = "error"
+                summary = (
+                    f"{label} print '{job.name}': {total_ok} succeeded, {total_fail} failed "
+                    f"across {len(job.target_ips)} printer(s)."
+                )
+            else:
+                run_status = "error"
+                log_status = "error"
+                summary = (
+                    f"{label} print '{job.name}': failed on all {total_fail} print dispatch(es)."
+                )
+
+            updated = store.record_print_job_run(
+                job.id,
+                run_slot=effective_slot if trigger == "scheduled" else None,
+                status=run_status,
+                summary=summary,
+                run_at=now.isoformat(),
+            )
+            store.add_log("scheduled_print", log_status, summary)
+            return self.to_response(updated or job, now_utc=now)
+        finally:
+            with self._guard:
+                self._running_ids.discard(job_id)

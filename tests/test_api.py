@@ -299,3 +299,108 @@ def test_daily_head_clean_automation_endpoints(tmp_path: Path):
         logs = client.get("/api/logs").json()
         assert any(entry["action"] == "scheduled_head_clean" for entry in logs)
 
+
+def test_scheduled_print_jobs_crud_files_and_run_now(tmp_path: Path):
+    import io
+    from PIL import Image
+
+    with _make_client(tmp_path) as client:
+        printers = client.post("/api/demo/load").json()
+        ip = printers[0]["ip"]
+
+        # Create a daily print schedule
+        create_res = client.post(
+            "/api/automation/print-jobs",
+            json={
+                "name": "Morning 2-File Pack",
+                "enabled": True,
+                "frequency": "daily",
+                "times": ["08:00", "14:00"],
+                "days_of_week": [0, 1, 2, 3, 4, 5, 6],
+                "utc_offset_minutes": 180,
+                "target_ips": [ip],
+                "copies": 1,
+                "color_mode": "color",
+                "paper_size": "a4",
+                "sides": "one-sided",
+            },
+        )
+        assert create_res.status_code == 201
+        job = create_res.json()
+        job_id = job["id"]
+        assert job["times"] == ["08:00", "14:00"]
+        assert job["files"] == []
+
+        # Upload 2 files at once (PDF + PNG)
+        pdf_buf = io.BytesIO()
+        Image.new("RGB", (200, 280), (255, 255, 255)).save(pdf_buf, format="PDF")
+        png_buf = io.BytesIO()
+        Image.new("RGB", (200, 200), (40, 140, 220)).save(png_buf, format="PNG")
+
+        up_res = client.post(
+            f"/api/automation/print-jobs/{job_id}/files",
+            files=[
+                ("files", ("sheet1.pdf", pdf_buf.getvalue(), "application/pdf")),
+                ("files", ("sheet2.png", png_buf.getvalue(), "image/png")),
+            ],
+        )
+        assert up_res.status_code == 200
+        job_with_files = up_res.json()
+        assert len(job_with_files["files"]) == 2
+        assert job_with_files["next_run_at"] is not None
+
+        # Unsupported binary file rejected with 400
+        bad_up = client.post(
+            f"/api/automation/print-jobs/{job_id}/files",
+            files=[("files", ("bad.bin", b"\x00\x01\x02\x03", "application/octet-stream"))],
+        )
+        assert bad_up.status_code == 400
+
+        # Switch to Weekly (Mon & Thu) via PUT
+        upd_res = client.put(
+            f"/api/automation/print-jobs/{job_id}",
+            json={
+                "name": "Weekly 2-File Pack",
+                "enabled": True,
+                "frequency": "weekly",
+                "times": ["09:00"],
+                "days_of_week": [0, 3],
+                "utc_offset_minutes": 180,
+                "target_ips": [ip],
+                "copies": 2,
+                "color_mode": "monochrome",
+                "paper_size": "a4",
+                "sides": "one-sided",
+            },
+        )
+        assert upd_res.status_code == 200
+        assert upd_res.json()["frequency"] == "weekly"
+        assert upd_res.json()["days_of_week"] == [0, 3]
+        assert len(upd_res.json()["files"]) == 2
+
+        # Toggle OFF & back ON
+        off_res = client.post(f"/api/automation/print-jobs/{job_id}/toggle", json={"enabled": False})
+        assert off_res.status_code == 200
+        assert off_res.json()["enabled"] is False
+        assert off_res.json()["next_run_at"] is None
+
+        on_res = client.post(f"/api/automation/print-jobs/{job_id}/toggle", json={"enabled": True})
+        assert on_res.status_code == 200
+        assert on_res.json()["enabled"] is True
+
+        # Run Now prints both attached files
+        run_res = client.post(f"/api/automation/print-jobs/{job_id}/run-now")
+        assert run_res.status_code == 200
+        assert run_res.json()["last_run_status"] == "success"
+        assert "2 file(s)" in run_res.json()["last_run_summary"]
+
+        # Remove one file, then delete schedule
+        f1_id = job_with_files["files"][0]["id"]
+        rm_file = client.delete(f"/api/automation/print-jobs/{job_id}/files/{f1_id}")
+        assert rm_file.status_code == 200
+        assert len(rm_file.json()["files"]) == 1
+
+        del_res = client.delete(f"/api/automation/print-jobs/{job_id}")
+        assert del_res.status_code == 200
+        assert client.get("/api/automation/print-jobs").json() == []
+

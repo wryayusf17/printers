@@ -1087,6 +1087,54 @@ def _dispatch_pages_to_printer(
     return f"Raw TCP {port}", "PCL5c Raster (300 DPI)", None
 
 
+def validate_printable_file(filename: str, content: bytes) -> None:
+    """Validate that uploaded bytes are a non-empty supported printable file."""
+    safe_name = Path(filename or "document").name
+    if not content:
+        raise ValueError(f"File '{safe_name}' is empty.")
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise ValueError(f"File '{safe_name}' exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.")
+
+    ext = Path(safe_name).suffix.lower()
+    is_pdf = ext == ".pdf" or content[:5] == b"%PDF-"
+    if is_pdf:
+        try:
+            doc = pdfium.PdfDocument(content)
+            if len(doc) == 0:
+                doc.close()
+                raise ValueError(f"PDF '{safe_name}' contains no pages.")
+            doc.close()
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"Invalid or encrypted PDF '{safe_name}': {exc}") from exc
+        return
+    if ext in IMAGE_EXTENSIONS:
+        try:
+            im = Image.open(io.BytesIO(content))
+            im.verify()
+        except Exception as exc:
+            raise ValueError(f"Corrupted image '{safe_name}': {exc}") from exc
+        return
+    if ext == ".docx":
+        extract_docx_text(content)
+        return
+    if ext in TEXT_EXTENSIONS or ext in RAW_EXTENSIONS:
+        return
+    # Unknown extension: try image, else allow UTF-8 text if no null bytes
+    try:
+        im = Image.open(io.BytesIO(content))
+        im.verify()
+        return
+    except Exception:
+        pass
+    if b"\x00" in content[:1024]:
+        raise ValueError(
+            f"Unsupported binary file '{safe_name}'. "
+            "Supported formats: PDF, PNG, JPG, WebP, BMP, TIFF, DOCX, TXT/CSV/MD/LOG, PCL/PS."
+        )
+
+
 def print_uploaded_file(
     ip: str,
     store: PrinterStore,

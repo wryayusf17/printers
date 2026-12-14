@@ -332,3 +332,168 @@ class DailyHeadCleanStatusResponse(BaseModel):
     next_run_local: str | None = None
     server_time_local: str | None = None
     eligible_printers: int = 0
+
+
+PrintScheduleFrequency = Literal["daily", "weekly"]
+
+
+def _validate_ipv4_list(values: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        item = raw.strip()
+        if not item:
+            continue
+        try:
+            addr = str(ipaddress.IPv4Address(item))
+        except ValueError as exc:
+            raise ValueError(f"Invalid target printer IPv4 address: {item!r}") from exc
+        if addr not in seen:
+            seen.add(addr)
+            cleaned.append(addr)
+    return cleaned
+
+
+class ScheduledPrintFile(BaseModel):
+    id: str
+    filename: str
+    stored_name: str
+    size_bytes: int = 0
+    uploaded_at: str
+
+
+class ScheduledPrintJob(BaseModel):
+    id: str
+    name: str = Field(..., min_length=1, max_length=120)
+    enabled: bool = True
+    frequency: PrintScheduleFrequency = "daily"
+    times: list[str] = Field(default_factory=lambda: ["08:00"])
+    days_of_week: list[int] = Field(default_factory=lambda: [0, 1, 2, 3, 4, 5, 6])
+    utc_offset_minutes: int = Field(default=0, ge=-720, le=840)
+    target_ips: list[str] = Field(default_factory=list)
+    copies: int = Field(default=1, ge=1, le=50)
+    color_mode: ColorMode = "color"
+    paper_size: PaperSize = "a4"
+    sides: DuplexMode = "one-sided"
+    page_range: str | None = None
+    fit_mode: FitMode = "fit"
+    files: list[ScheduledPrintFile] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+    last_run_at: str | None = None
+    last_run_status: AutomationRunStatus | None = None
+    last_run_summary: str | None = None
+    last_run_slots: list[str] = Field(default_factory=list)
+
+    @field_validator("times")
+    @classmethod
+    def validate_times(cls, values: list[str]) -> list[str]:
+        normalized = sorted({_normalize_hhmm(v) for v in values if v and v.strip()})
+        if not normalized:
+            raise ValueError("At least one scheduled time (HH:MM) is required.")
+        if len(normalized) > 12:
+            raise ValueError("At most 12 scheduled times per day are supported.")
+        return normalized
+
+    @field_validator("days_of_week")
+    @classmethod
+    def validate_days(cls, values: list[int]) -> list[int]:
+        cleaned = sorted({int(d) for d in values})
+        if not cleaned:
+            raise ValueError("Select at least one day of the week.")
+        if any(d < 0 or d > 6 for d in cleaned):
+            raise ValueError("Days of week must be integers from 0 (Mon) to 6 (Sun).")
+        return cleaned
+
+    @field_validator("target_ips")
+    @classmethod
+    def validate_targets(cls, values: list[str]) -> list[str]:
+        return _validate_ipv4_list(values)
+
+    @model_validator(mode="after")
+    def normalize_daily_days(self) -> "ScheduledPrintJob":
+        if self.frequency == "daily":
+            self.days_of_week = [0, 1, 2, 3, 4, 5, 6]
+        return self
+
+
+class ScheduledPrintJobUpsertRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    enabled: bool = True
+    frequency: PrintScheduleFrequency = "daily"
+    times: list[str] = Field(default_factory=lambda: ["08:00"])
+    days_of_week: list[int] = Field(default_factory=lambda: [0, 1, 2, 3, 4, 5, 6])
+    utc_offset_minutes: int = Field(default=0, ge=-720, le=840)
+    target_ips: list[str] = Field(default_factory=list)
+    copies: int = Field(default=1, ge=1, le=50)
+    color_mode: ColorMode = "color"
+    paper_size: PaperSize = "a4"
+    sides: DuplexMode = "one-sided"
+    page_range: str | None = None
+    fit_mode: FitMode = "fit"
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Schedule name cannot be empty.")
+        return cleaned
+
+    @field_validator("times")
+    @classmethod
+    def validate_times(cls, values: list[str]) -> list[str]:
+        normalized = sorted({_normalize_hhmm(v) for v in values if v and v.strip()})
+        if not normalized:
+            raise ValueError("At least one scheduled time (HH:MM) is required.")
+        if len(normalized) > 12:
+            raise ValueError("At most 12 scheduled times per day are supported.")
+        return normalized
+
+    @field_validator("days_of_week")
+    @classmethod
+    def validate_days(cls, values: list[int]) -> list[int]:
+        cleaned = sorted({int(d) for d in values})
+        if not cleaned:
+            raise ValueError("Select at least one day of the week.")
+        if any(d < 0 or d > 6 for d in cleaned):
+            raise ValueError("Days of week must be integers from 0 (Mon) to 6 (Sun).")
+        return cleaned
+
+    @field_validator("target_ips")
+    @classmethod
+    def validate_targets(cls, values: list[str]) -> list[str]:
+        return _validate_ipv4_list(values)
+
+    @model_validator(mode="after")
+    def normalize_daily_days(self) -> "ScheduledPrintJobUpsertRequest":
+        if self.frequency == "daily":
+            self.days_of_week = [0, 1, 2, 3, 4, 5, 6]
+        return self
+
+
+class ScheduledPrintJobResponse(BaseModel):
+    id: str
+    name: str
+    enabled: bool
+    frequency: PrintScheduleFrequency
+    times: list[str]
+    days_of_week: list[int]
+    utc_offset_minutes: int
+    target_ips: list[str]
+    copies: int
+    color_mode: ColorMode
+    paper_size: PaperSize
+    sides: DuplexMode
+    page_range: str | None = None
+    fit_mode: FitMode
+    files: list[ScheduledPrintFile] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+    running: bool = False
+    last_run_at: str | None = None
+    last_run_status: AutomationRunStatus | None = None
+    last_run_summary: str | None = None
+    next_run_at: str | None = None
+    next_run_local: str | None = None
+    server_time_local: str | None = None

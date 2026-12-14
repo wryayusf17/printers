@@ -69,6 +69,7 @@ Finds printers across flat `/16` networks and routed multi-VLAN offices in secon
   - Default cooldowns: **10 min** Head Clean · **1 min** Nozzle Check / Test Page · **2 min** Reboot (all live-tunable in Settings)
 - **Automatic rollback** on network errors so a failed send never locks out a button
 - **24-hour Head Clean counter** warns staff before running repeated ink-heavy cleaning cycles
+- **Dedicated Scheduled Print Automation Screen (`/print-schedules`):** Upload 1, 2, or up to 10 files (PDF, images, DOCX, text, PCL/PS) and schedule them to print automatically **per day** or **per week** at exact times on any selected printers — each rule with its own ON/OFF switch, copies/duplex/color settings, and manual **Run Now** button
 - **Web-Managed Head Clean Scheduler:** Built-in background scheduler with a 1-click **ON/OFF toggle switch**, inline time picker, and full **Manage Schedule** UI to configure multiple daily run times, active days of the week, timezone, clean mode/strength, and target printers (all online inkjets, all online printers, or custom-selected printers) — with restart-safe per-slot deduplication
 - **Live ticking `MM:SS` countdown timers** on every card + slide-over **Maintenance Activity Log**
 - **Optional Password Protection** (`DASHBOARD_PASSWORD` env var with HMAC-signed Bearer tokens)
@@ -216,6 +217,10 @@ Interactive OpenAPI / Swagger documentation is built in at **`http://localhost:8
 | `POST /api/printers/{ip}/head-clean` | Trigger vendor-appropriate Clean (`mode`: `all`/`black`/`color`, `strength`: `normal`/`strong`/`strongest`); returns `429` if cooling down |
 | `POST /api/printers/{ip}/nozzle-check` | Trigger Nozzle Check / Print Quality Check / PCL5c CMYK Test Page; returns `429` if cooling down |
 | `POST /api/printers/{ip}/reboot` | Trigger RFC 3805 SNMP reboot (`reset_type`: `cold`/`warm`); returns `429` if cooling down |
+| `GET` / `POST /api/automation/print-jobs` | List or create daily/weekly scheduled multi-file print jobs |
+| `PUT` / `DELETE /api/automation/print-jobs/{id}` | Update or delete a scheduled print job and its stored files |
+| `POST /api/automation/print-jobs/{id}/files` | Upload 1 or multiple files (`multipart/form-data`) onto a scheduled print job |
+| `POST /api/automation/print-jobs/{id}/toggle` & `/run-now` | Toggle a scheduled print job ON/OFF or print all attached files immediately |
 | `GET` / `PUT /api/automation/daily-clean` | View or manage scheduled head clean (`enabled`, `times`, `days_of_week`, `utc_offset_minutes`, `mode`, `strength`, `inkjet_only`, `target_ips`) |
 | `POST /api/automation/daily-clean/toggle` | Instant ON/OFF switch for daily scheduled head cleaning (`{"enabled": true|false}`) |
 | `POST /api/automation/daily-clean/run-now` | Manually trigger the configured fleet head clean across all online printers |
